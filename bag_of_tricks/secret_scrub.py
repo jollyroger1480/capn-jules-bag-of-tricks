@@ -7,19 +7,33 @@ BEFORE anything hits git push or a public article.
 Safety contract:
   - Secrets are NEVER silently auto-deleted — they are reported with file:line and
     cause a non-zero exit code (ready for git pre-commit hooks).
+  - A file the scanner could not read is always listed under "unscanned"; with --staged
+    or --strict it also fails the scan, because "not read" must not pass as "clean" there.
+  - Backup copies (*.bak, *.orig, *~) are junk AND are still scanned for secrets.
   - --clean-junk only touches reversible build/editor junk (__pycache__, *.bak, *.swp,
     .DS_Store, *.orig, *.pyc) and runs in dry-run mode unless --apply is passed.
 """
 from __future__ import annotations
 
 import os
-import re
 import shutil
+import stat
 import subprocess
+import tempfile
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
 from .config import CONFIG_DIR
+from .safety import (
+    SECRET_PATTERNS,
+    find_secrets,
+    git_cmd,
+    is_secret_name,
+    mask,
+    secret_value,
+    strip_control,
+)
 
 SKIP_WALK_DIRS = {".git", "node_modules", ".venv", "venv", "dist", "build"}
 BINARY_EXTS = {
@@ -28,38 +42,24 @@ BINARY_EXTS = {
     ".gguf", ".safetensors", ".onnx", ".pth", ".bin", ".so", ".dll", ".exe",
     ".woff", ".woff2", ".ttf", ".otf", ".cube", ".blend",
 }
-SECRET_FILENAMES = {
-    ".env", ".env.local", ".env.prod", ".env.production", "id_rsa", "id_ed25519",
-    "credentials.json", "service_account.json", "client_secret.json",
-}
-SECRET_FILENAMES_LOWER = {f.lower() for f in SECRET_FILENAMES}
-SECRET_FILE_EXTS = {".pem", ".key", ".p12", ".pfx", ".kdbx"}
-
 JUNK_DIR_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 JUNK_FILE_PATTERNS = (".DS_Store", "Thumbs.db")
 JUNK_EXTS = {".bak", ".orig", ".swp", ".swo", ".pyc", ".pyo", ".rej"}
-
-SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
-    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b")),
-    ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
-    ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{28,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b")),
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
-    ("telegram-bot-token", re.compile(r"\b[0-9]{8,11}:AA[A-Za-z0-9_-]{30,}\b")),
-    ("generic-secret-assign", re.compile(
-        r"""(?i)\b(?:api_key|api_secret|access_token|auth_token|client_secret|db_password|private_key)\b\s*[:=]\s*["']([A-Za-z0-9/+_.-]{16,})["']"""
-    )),
-]
-
-# Ignore obvious placeholder values in docs/examples
-PLACEHOLDER_HINTS = ("example", "placeholder", "your_", "replace_me", "changeme", "dummy", "xxxx", "000000")
+# Junk whose bytes are compiled or editor-internal: flagged as junk, content not scanned.
+JUNK_OPAQUE_EXTS = {".pyc", ".pyo"}
+# Files up to this size are scanned whole; bigger ones are reported as unscanned.
+MAX_SCAN_BYTES = 20 * 1024 * 1024
 
 
 def load_blocklist(extra_path: Path | None = None) -> list[str]:
-    """Load optional local-only private terms (usernames, IPs, company names) to forbid in public repos."""
+    """Load optional local-only private terms (usernames, IPs, company names) to forbid in public repos.
+
+    A path given explicitly must exist: a typo must not turn the blocklist off without a word.
+    """
     terms: list[str] = []
     cand = extra_path or (CONFIG_DIR / "scrub_blocklist.txt")
+    if extra_path is not None and not cand.is_file():
+        raise FileNotFoundError(f"blocklist file not found: {cand}")
     if cand.is_file():
         try:
             for ln in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -67,13 +67,13 @@ def load_blocklist(extra_path: Path | None = None) -> list[str]:
                 if s and not s.startswith("#"):
                     terms.append(s)
         except OSError:
-            pass
+            if extra_path is not None:
+                raise
     return terms
 
 
-def _is_placeholder(match_str: str) -> bool:
-    low = match_str.lower()
-    return any(h in low for h in PLACEHOLDER_HINTS)
+def _is_junk_name(fn: str) -> bool:
+    return fn in JUNK_FILE_PATTERNS or os.path.splitext(fn)[1].lower() in JUNK_EXTS or fn.endswith("~")
 
 
 def _scan_text(
@@ -82,205 +82,284 @@ def _scan_text(
     block_terms: list[str],
     secret_hits: list[dict[str, Any]],
 ) -> None:
-    for lineno, line in enumerate(text.splitlines(), 1):
-        for rule_name, rx in SECRET_PATTERNS:
-            m = rx.search(line)
-            if m and not _is_placeholder(m.group(0)):
-                # Redact matched value so the report itself never leaks the secret!
-                redacted = m.group(0)[:6] + "..." + m.group(0)[-3:] if len(m.group(0)) > 12 else "***"
-                secret_hits.append({
-                    "file": rel,
-                    "line": lineno,
-                    "rule": rule_name,
-                    "snippet": redacted,
-                })
-        if block_terms:
-            low_line = line.lower()
-            for bt in block_terms:
-                if bt in low_line:
-                    secret_hits.append({
-                        "file": rel,
-                        "line": lineno,
-                        "rule": "blocklist-term",
-                        "snippet": bt[:2] + "***",
-                    })
+    """Whole-text regex pass to find candidate lines, then an exact per-line check."""
+    starts = [0]
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+
+    def line_of(offset: int) -> int:
+        return bisect_right(starts, offset)
+
+    def line_text(lineno: int) -> str:
+        st = starts[lineno - 1]
+        en = starts[lineno] - 1 if lineno < len(starts) else len(text)
+        return text[st:en]
+
+    candidates: set[int] = set()
+    for _rule, rx in SECRET_PATTERNS:
+        for m in rx.finditer(text):
+            candidates.add(line_of(m.start()))
+    for lineno in sorted(candidates):
+        for rule_name, m in find_secrets(line_text(lineno)):
+            # Mask the value so the report itself never leaks the secret.
+            secret_hits.append({"file": rel, "line": lineno, "rule": rule_name, "snippet": mask(secret_value(m))})
+
+    if block_terms:
+        low = text.lower()
+        for bt in block_terms:
+            seen: set[int] = set()
+            at = low.find(bt)
+            while at != -1:
+                lineno = line_of(at)
+                if lineno not in seen:
+                    seen.add(lineno)
+                    secret_hits.append({"file": rel, "line": lineno, "rule": "blocklist-term", "snippet": bt[:2] + "***"})
+                at = low.find(bt, at + len(bt))
 
 
-def _staged_files(root: Path) -> tuple[list[str], str | None]:
+def _decode(raw: bytes) -> str:
+    # NUL bytes do not make a file safe: a secret can sit behind one. Drop them and scan.
+    return raw.replace(b"\x00", b"").decode("utf-8", errors="ignore")
+
+
+def _staged_entries(root: Path) -> tuple[list[tuple[str, str]], str | None]:
+    """(path, blob sha) for every staged add/change. Submodule links are left out."""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "diff", "--cached", "--name-only", "--diff-filter=ACMR", "--relative", "-z"],
+            git_cmd(root, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames",
+                    "--diff-filter=ACM", "--relative", "-z"),
             capture_output=True,
-            timeout=15,
+            timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [], str(exc)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="ignore").strip() or "git diff --cached failed"
         return [], err
-    rels = [p.decode("utf-8", errors="surrogateescape") for p in proc.stdout.split(b"\x00") if p]
-    return sorted(rels), None
+    toks = proc.stdout.split(b"\x00")
+    out: list[tuple[str, str]] = []
+    idx = 0
+    while idx + 1 < len(toks):
+        meta = toks[idx].decode("ascii", errors="ignore").split()
+        path = toks[idx + 1].decode("utf-8", errors="surrogateescape")
+        idx += 2
+        if len(meta) < 5 or not meta[0].startswith(":"):
+            continue
+        if meta[1] == "160000":
+            continue
+        out.append((path, meta[3]))
+    return sorted(out), None
 
 
-def _read_staged_blob(root: Path, rel: str, max_file_bytes: int, large_file_mb: float) -> tuple[bytes | None, int | None]:
-    spec = f":0:./{rel}"
-    sz: int | None = None
-    try:
-        sz_proc = subprocess.run(
-            ["git", "-C", str(root), "cat-file", "-s", spec],
-            capture_output=True,
-            timeout=10,
-        )
-        if sz_proc.returncode == 0:
-            sz = int(sz_proc.stdout.decode("ascii", errors="ignore").strip())
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    if sz is not None and (sz == 0 or sz > max_file_bytes):
-        return None, sz
-    try:
-        blob_proc = subprocess.run(
-            ["git", "-C", str(root), "show", spec],
-            capture_output=True,
-            timeout=15,
-        )
-        if blob_proc.returncode == 0:
-            raw = blob_proc.stdout
-            return raw, len(raw) if sz is None else sz
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return None, sz
+def _read_blobs(root: Path, shas: list[str]) -> dict[str, bytes | None]:
+    """Read many blobs with one `git cat-file --batch`. None = missing or over MAX_SCAN_BYTES."""
+    out: dict[str, bytes | None] = {}
+    want = sorted(set(shas))
+    if not want:
+        return out
+    with tempfile.TemporaryFile() as req:
+        req.write(("\n".join(want) + "\n").encode("ascii"))
+        req.seek(0)
+        try:
+            proc = subprocess.Popen(git_cmd(root, "cat-file", "--batch"), stdin=req,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return out
+        assert proc.stdout is not None
+        try:
+            for sha in want:
+                header = proc.stdout.readline().split()
+                if len(header) < 3 or not header[2].isdigit():
+                    out[sha] = None  # "<sha> missing"
+                    continue
+                size = int(header[2])
+                if size > MAX_SCAN_BYTES:
+                    left = size + 1
+                    while left > 0:
+                        chunk = proc.stdout.read(min(left, 1 << 20))
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+                    out[sha] = None
+                    continue
+                data = proc.stdout.read(size)
+                proc.stdout.read(1)
+                out[sha] = data if len(data) == size else None
+        finally:
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return out
+
+
+def _report(root: Path, staged: bool, **kw: Any) -> dict[str, Any]:
+    rep: dict[str, Any] = {
+        "root": str(root),
+        "staged": staged,
+        "files_scanned": 0,
+        "secret_hits": [],
+        "junk_paths": [],
+        "large_files": [],
+        "unscanned": [],
+        "clean": False,
+    }
+    rep.update(kw)
+    return rep
 
 
 def scrub_directory(
     root: Path,
     *,
     blocklist: list[str] | None = None,
-    max_file_bytes: int = 1024 * 1024,
+    max_file_bytes: int = MAX_SCAN_BYTES,
     large_file_mb: float = 50.0,
     staged: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
+    """Scan a directory, a single file, or (staged=True) the git index of a repo.
+
+    Unscanned files are always listed; they make `clean` False when `staged` or `strict`.
+    """
     root = root.resolve()
     block_terms = [t.lower() for t in (blocklist or []) if t.strip()]
     secret_hits: list[dict[str, Any]] = []
     junk_paths: list[str] = []
     large_files: list[dict[str, Any]] = []
+    unscanned: list[dict[str, str]] = []
     files_scanned = 0
+    max_file_bytes = min(max_file_bytes, MAX_SCAN_BYTES)
+
+    if not root.exists():
+        return _report(root, staged, error=f"path not found: {root}")
+
+    def check(rel: str, fn: str, size: int | None, load: Any) -> None:
+        """Shared per-file policy for the staged and on-disk walks."""
+        nonlocal files_scanned
+        ext = os.path.splitext(fn)[1].lower()
+        if _is_junk_name(fn):
+            junk_paths.append(rel)
+            if ext in JUNK_OPAQUE_EXTS or fn in JUNK_FILE_PATTERNS:
+                return
+        if is_secret_name(fn):
+            secret_hits.append({"file": rel, "line": 0, "rule": "secret-file", "snippet": strip_control(fn)})
+            return
+        if size is not None and size > large_file_mb * 1024 * 1024:
+            large_files.append({"file": rel, "size_mb": round(size / (1024 * 1024), 2)})
+        if ext in BINARY_EXTS or size == 0:
+            return
+        if size is not None and size > max_file_bytes:
+            unscanned.append({"file": rel, "reason": f"over {max_file_bytes // (1024 * 1024)} MB"})
+            return
+        raw = load()
+        if raw is None:
+            unscanned.append({"file": rel, "reason": "could not be read"})
+            return
+        if not raw:
+            return
+        files_scanned += 1
+        _scan_text(rel, _decode(raw), block_terms, secret_hits)
 
     if staged:
-        rels, err = _staged_files(root)
+        if not root.is_dir():
+            return _report(root, True, error=f"--staged needs a directory inside a git repo: {root}")
+        entries, err = _staged_entries(root)
         if err is not None:
-            return {
-                "root": str(root),
-                "staged": True,
-                "files_scanned": 0,
-                "secret_hits": [],
-                "junk_paths": [],
-                "large_files": [],
-                "clean": False,
-                "error": err,
-            }
-        for rel in rels:
+            return _report(root, True, error=err)
+        wanted = [sha for rel, sha in entries if os.path.splitext(rel)[1].lower() not in BINARY_EXTS]
+        blobs = _read_blobs(root, wanted)
+        for rel, sha in entries:
             rp = Path(rel)
-            fn = rp.name
-            low_fn = fn.lower()
-            ext = rp.suffix.lower()
-            if any(part in JUNK_DIR_NAMES for part in rp.parts[:-1]) or fn in JUNK_FILE_PATTERNS or ext in JUNK_EXTS or fn.endswith("~"):
+            if any(part in JUNK_DIR_NAMES for part in rp.parts[:-1]):
                 junk_paths.append(rel)
                 continue
-            if low_fn in SECRET_FILENAMES_LOWER or ext in SECRET_FILE_EXTS:
-                secret_hits.append({"file": rel, "line": 0, "rule": "secret-file", "snippet": fn})
-                continue
-            raw, sz = _read_staged_blob(root, rel, max_file_bytes, large_file_mb)
-            eff_sz = sz if sz is not None else (len(raw) if raw is not None else None)
-            if eff_sz is not None and eff_sz > large_file_mb * 1024 * 1024:
-                large_files.append({"file": rel, "size_mb": round(eff_sz / (1024 * 1024), 2)})
-            if raw is None or ext in BINARY_EXTS or len(raw) == 0 or len(raw) > max_file_bytes:
-                continue
-            if b"\x00" in raw[:4096]:
-                continue
-            files_scanned += 1
-            _scan_text(rel, raw.decode("utf-8", errors="ignore"), block_terms, secret_hits)
-        return {
-            "root": str(root),
-            "staged": True,
-            "files_scanned": files_scanned,
-            "secret_hits": secret_hits,
-            "junk_paths": sorted(set(junk_paths)),
-            "large_files": large_files,
-            "clean": len(secret_hits) == 0,
-        }
-
-    for dirpath, dirnames, filenames in os.walk(root):
-        dp = Path(dirpath)
-        # Flag junk directories and prune them from descending
-        keep_dirs = []
-        for dn in sorted(dirnames):
-            if dn in JUNK_DIR_NAMES:
-                junk_paths.append(str((dp / dn).relative_to(root)))
-                continue
-            if dn in SKIP_WALK_DIRS:
-                continue
-            keep_dirs.append(dn)
-        dirnames[:] = keep_dirs
-
-        for fn in sorted(filenames):
-            fp = dp / fn
-            rel = str(fp.relative_to(root))
-            low_fn = fn.lower()
-            ext = fp.suffix.lower()
-
-            if fn in JUNK_FILE_PATTERNS or ext in JUNK_EXTS or fn.endswith("~"):
-                junk_paths.append(rel)
-                continue
-
-            if low_fn in SECRET_FILENAMES_LOWER or ext in SECRET_FILE_EXTS:
-                secret_hits.append({"file": rel, "line": 0, "rule": "secret-file", "snippet": fn})
-                continue
-
+            check(rel, rp.name, None, lambda sha=sha: blobs.get(sha))
+    elif root.is_file():
+        def load_one() -> bytes | None:
             try:
-                sz = fp.stat().st_size
+                return root.read_bytes()
             except OSError:
-                continue
+                return None
+        try:
+            one_size: int | None = root.stat().st_size
+        except OSError:
+            one_size = None
+        check(root.name, root.name, one_size, load_one)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dp = Path(dirpath)
+            keep_dirs = []
+            for dn in sorted(dirnames):
+                if dn in JUNK_DIR_NAMES:
+                    junk_paths.append(str((dp / dn).relative_to(root)))
+                    continue
+                if dn in SKIP_WALK_DIRS:
+                    continue
+                keep_dirs.append(dn)
+            dirnames[:] = keep_dirs
 
-            if sz > large_file_mb * 1024 * 1024:
-                large_files.append({"file": rel, "size_mb": round(sz / (1024 * 1024), 2)})
+            for fn in sorted(filenames):
+                fp = dp / fn
+                rel = str(fp.relative_to(root))
+                try:
+                    st = fp.lstat()
+                except OSError:
+                    unscanned.append({"file": rel, "reason": "could not be read"})
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    # The link itself holds no content; its target is scanned where it lives.
+                    if _is_junk_name(fn):
+                        junk_paths.append(rel)
+                    elif is_secret_name(fn):
+                        secret_hits.append({"file": rel, "line": 0, "rule": "secret-file", "snippet": strip_control(fn)})
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
 
-            if ext in BINARY_EXTS or sz == 0 or sz > max_file_bytes:
-                continue
+                def load(fp: Path = fp) -> bytes | None:
+                    try:
+                        return fp.read_bytes()
+                    except OSError:
+                        return None
+                check(rel, fn, st.st_size, load)
 
-            try:
-                raw = fp.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw[:4096]:
-                continue
-
-            files_scanned += 1
-            _scan_text(rel, raw.decode("utf-8", errors="ignore"), block_terms, secret_hits)
-
-    return {
-        "root": str(root),
-        "staged": False,
-        "files_scanned": files_scanned,
-        "secret_hits": secret_hits,
-        "junk_paths": sorted(set(junk_paths)),
-        "large_files": large_files,
-        "clean": len(secret_hits) == 0,
-    }
+    return _report(
+        root,
+        staged,
+        files_scanned=files_scanned,
+        secret_hits=sorted(secret_hits, key=lambda h: (h["file"], h["line"])),
+        junk_paths=sorted(set(junk_paths)),
+        large_files=large_files,
+        unscanned=unscanned,
+        clean=not secret_hits and not (unscanned and (staged or strict)),
+    )
 
 
 def clean_junk(root: Path, junk_rel_paths: list[str], *, apply: bool = False) -> dict[str, Any]:
+    """Delete junk paths. A symlink is removed as a link; what it points at is never touched."""
     root = root.resolve()
     removed: list[str] = []
     for rel in junk_rel_paths:
-        target = (root / rel).resolve()
-        # Strict containment guard: never delete outside root
-        if root not in target.parents:
+        raw = root / rel
+        try:
+            parent = raw.parent.resolve()
+        except (OSError, RuntimeError):
+            continue
+        target = parent / raw.name
+        # Strict containment guard: never delete outside root, never follow the leaf.
+        if parent != root and root not in parent.parents:
+            continue
+        if raw.name in ("", ".", ".."):
             continue
         if apply:
-            if target.is_dir():
+            if target.is_symlink():
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
-            elif target.exists() or target.is_symlink():
+            elif target.exists():
                 target.unlink(missing_ok=True)
         removed.append(rel)
     return {"applied": apply, "count": len(removed), "paths": removed}

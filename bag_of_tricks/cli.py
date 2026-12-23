@@ -1,90 +1,170 @@
 """Unified CLI entrypoint for Cap'n Jules' Bag of Tricks (`bag`).
 
-Usage:
-  bag find <words...>           Search fleet/project locations (SQLite FTS5 + mtime cache)
-  bag tool <words...>           Search local CLIs & MCP wrappers with static danger flags
-  bag ctx [repo]                One-shot ~400-token session cold-start context pack
-  bag map [dir]                 Build/print incremental AST + shell codemap (flags, defs, hazards)
-  bag slice <file> [symbol]     Extract a single function/class + imports instead of the whole file
-  bag diff [base]               Smart filtered git diff mapped to Python AST symbols
-  bag json [file|-]             Compact JSON structural schema + sample pipe table
-  bag log [file|-]              Strip ANSI/progress noise, dedupe lines & extract error windows
-  bag ports                     Listening TCP ports, top active processes & GPU busy snapshot
-  bag media <file>              4-line ffprobe spec card (+ H.264 level check, sheet, crop)
-  bag guard [opts] -- <cmd...>  Serialize heavy GPU/CPU jobs via PEP-446-safe flock + nice/ionice/RAM
-  bag fleet status|pick|sync    Multi-machine health, least-loaded picker & safe rsync
-  bag scrub [dir]               Pre-commit secret/blocklist scanner & reversible junk cleaner
-  bag hooks install [repo]      Install pre-commit scrub + post-commit/post-merge map git hooks
-  bag doctor                    Check index freshness, FTS5 status, broken symlinks, disk & fleet
-  bag refresh                   Incrementally refresh location, tool & FTS5 indexes (parallel SSH)
-  bag bench                     Run reproducible token & latency benchmark
-  bag init                      Create ~/.config/bag-of-tricks/config.json if missing
+COMMANDS below is the one list of subcommands: it feeds `bag --help` and each
+`bag <command> --help`. Library modules are imported inside the handler that needs
+them, so a command only pays for what it uses.
 """
 from __future__ import annotations
 
 import argparse
-import json
 import sys
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 from . import __version__
-from .bench import run_benchmark
-from .config import CONFIG_PATH, DEFAULT_CONFIG, load_config
-from .ctx_pack import DEFAULT_MAX_CHARS as CTX_DEFAULT_MAX_CHARS, build_context_pack
-from .diff_smart import DEFAULT_MAX_TOKENS as DIFF_DEFAULT_MAX_TOKENS, smart_diff
-from .fleet_map import build_location_index, load_location_index, search_locations
-from .fleet_ops import pick_best_host, probe_fleet, sync_to_fleet
-from .guard import run_guarded
-from .hooks_doctor import install_all_hooks, run_doctor
-from .json_peek import DEFAULT_MAX_COLS as JSON_DEFAULT_MAX_COLS, DEFAULT_ROWS as JSON_DEFAULT_ROWS, peek_json
-from .log_compact import compact_log
-from .media_card import inspect_media
-from .ports_map import DEFAULT_TOP_PROCS as PORTS_DEFAULT_TOP_PROCS, build_ports_map
-from .repo_map import build_repo_map, install_git_hooks
-from .secret_scrub import clean_junk, load_blocklist, scrub_directory
-from .slicer import list_symbols, slice_symbol
-from .tool_index import build_tools_index, load_tools_index
-from .tool_search import search_tools
+
+COMMANDS: dict[str, dict[str, str]] = {
+    "Find": {
+        "find": "Search project, model, and fleet locations",
+        "tool": "Search CLI & MCP tools with static danger flags",
+        "grep": "Compact content search: hits grouped per file, tagged with enclosing symbol",
+        "refs": "Where a symbol is defined and who uses it",
+        "tree": "Compact directory tree with file counts and sizes",
+    },
+    "Read": {
+        "ctx": "One-shot ~400-token session cold-start context pack",
+        "map": "Codemap of a repo or one script: flags, defs, hazards",
+        "outline": "Structure of one file: headings, keys, or symbols",
+        "slice": "Extract functions, classes, or line ranges instead of the whole file",
+        "json": "JSON schema and sample table",
+        "csv": "CSV/TSV column profile and sample rows",
+        "log": "Strip log noise, dedupe lines & extract error windows",
+        "media": "4-line ffprobe spec card + optional contact sheet & center crop",
+    },
+    "Change": {
+        "diff": "Smart git diff mapped to symbols, skipping lockfiles/binaries",
+        "recent": "What changed lately: uncommitted paths, commits, modified files",
+    },
+    "Run": {
+        "run": "Run a command and print only its result, errors, and tail",
+        "guard": "Run a heavy command under a lock + nice/ionice/RAM guard",
+        "ports": "Listening TCP ports, top processes & GPU snapshot",
+        "bench": "Reproducible local token & latency benchmark",
+    },
+    "Fleet and setup": {
+        "fleet": "Multi-machine health, load picker & safe rsync (status, pick, sync)",
+        "refresh": "Refresh location, tool & FTS5 indexes",
+        "doctor": "Check indexes, broken symlinks, disk & fleet",
+        "init": "Write starter config.json if not present",
+    },
+    "Safety": {
+        "scrub": "Scan for leaked secrets/blocklist terms & clean junk",
+        "hooks": "Install pre-commit scrub + codemap refresh git hooks",
+    },
+}
+
+# Commands whose module supplies its own cli_args(parser) and cli_run(args).
+PLUGINS = {
+    "run": "run_compact",
+    "recent": "recent",
+    "tree": "tree_view",
+    "refs": "refs",
+    "csv": "csv_peek",
+    "outline": "outline",
+}
+
+NEEDS_CONFIG = {"find", "tool", "refresh", "fleet", "doctor"}
+ALL_HITS = 1_000_000
 
 
-def _print_locations(hits: list[dict], as_json: bool) -> None:
+def _plugin(name: str) -> Any:
+    return import_module(f".{PLUGINS[name]}", __package__)
+
+
+def _help_epilog() -> str:
+    lines: list[str] = []
+    for group, commands in COMMANDS.items():
+        lines.append(f"{group}:")
+        lines.extend(f"  {name:<9s}{text}" for name, text in commands.items())
+        lines.append("")
+    lines.append("Options of one command: bag <command> --help")
+    return "\n".join(lines)
+
+
+def _print_json(obj: Any) -> None:
+    import json
+
+    print(json.dumps(obj, indent=2))
+
+
+def _read_input(source: str, label: str) -> str | None:
+    """Text of a file or of stdin ('-'); None (after one stderr line) when it cannot be read."""
+    if source == "-":
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is None:  # a text-only stand-in for stdin
+            return sys.stdin.read()
+        return stream.read().decode("utf-8-sig", errors="replace")
+    p = Path(source)
+    if not p.is_file():
+        print(f"{label} file not found: {p}", file=sys.stderr)
+        return None
+    try:
+        return p.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        print(f"{label} file not readable: {exc}", file=sys.stderr)
+        return None
+
+
+def _print_hits(hits: list[dict], limit: int, terms: list[str], as_json: bool, show: Any) -> None:
+    """Print search hits, then say how many were cut, or where to look next when there were none."""
+    total = len(hits)
+    hits = hits[: max(1, limit)]
+    more = total - len(hits)
     if as_json:
-        print(json.dumps(hits, indent=2))
-        return
-    if not hits:
-        print("No matching locations. Run: bag refresh")
-        return
-    for e in hits:
-        print(f"[{e.get('host', 'local')}:{e.get('kind', 'loc')}] {e.get('name')} -> {e.get('path')}")
-        if e.get("desc"):
-            print(f"    {e['desc']}")
+        _print_json(hits)
+    else:
+        for hit in hits:
+            show(hit)
+    if not total:
+        import shlex
+
+        text = shlex.quote(" ".join(terms)) if terms else "<text>"
+        print(f"no hits; try: bag grep {text}", file=sys.stderr)
+    elif more and not as_json:
+        print(f"+{more} more")
 
 
-def _print_tools(hits: list[dict], as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(hits, indent=2))
-        return
-    if not hits:
-        print("No matching tools. Run: bag refresh")
-        return
-    for t in hits:
-        flags = " ".join(f"[{f}]" for f in (t.get("danger") or []))
-        flag_str = f" {flags}" if flags else ""
-        print(f"[{t.get('src', 'cli')}] {t.get('name')}{flag_str} -> {t.get('path')}")
-        if t.get("description"):
-            print(f"    {t['description']}")
+def _repo_root_of(path: Path) -> Path:
+    """Nearest git root above a file, else its own directory."""
+    parents = path.resolve().parents
+    return next((d for d in parents if (d / ".git").exists()), parents[0])
 
 
-def main(argv: list[str] | None = None) -> int:
+def _show_location(e: dict) -> None:
+    print(f"[{e.get('host', 'local')}:{e.get('kind', 'loc')}] {e.get('name')} -> {e.get('path')}")
+    if e.get("desc"):
+        print(f"    {e['desc']}")
+
+
+def _show_tool(t: dict) -> None:
+    flags = " ".join(f"[{f}]" for f in (t.get("danger") or []))
+    flag_str = f" {flags}" if flags else ""
+    print(f"[{t.get('src', 'cli')}] {t.get('name')}{flag_str} -> {t.get('path')}")
+    if t.get("description"):
+        print(f"    {t['description']}")
+
+
+def _build_parser(argv: list[str]) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="bag",
-        description="Cap'n Jules' Bag of Tricks — Zero-dependency location, tool, codemap, slice, log, guard & fleet toolkit.",
+        description="Cap'n Jules' Bag of Tricks — find and read things fast with few tokens.",
+        epilog=_help_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--version", action="version", version=f"bag-of-tricks {__version__}")
     ap.add_argument("--config", type=Path, default=None, help="Path to config.json")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    # dest is not "cmd": `bag run` has its own argument of that name.
+    sub = ap.add_subparsers(dest="bag_command", metavar="<command>", required=True)
+    # No help= here: the grouped epilog already lists every command once.
+    parsers = {
+        name: sub.add_parser(name, description=text) for group in COMMANDS.values() for name, text in group.items()
+    }
+    for name in PLUGINS:
+        if name in argv:  # only then can it be the chosen command
+            _plugin(name).cli_args(parsers[name])
 
-    p_find = sub.add_parser("find", help="Search project, model, and fleet locations")
+    p_find = parsers["find"]
     p_find.add_argument("terms", nargs="*", help="Search keywords")
     p_find.add_argument("--kind", choices=["project", "model", "tool", "asset", "site", "backup", "location"])
     p_find.add_argument("--host", help="Filter by host name")
@@ -92,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     p_find.add_argument("--rebuild", action="store_true")
     p_find.add_argument("--json", action="store_true")
 
-    p_tool = sub.add_parser("tool", help="Search CLI & MCP tools with static danger flags")
+    p_tool = parsers["tool"]
     p_tool.add_argument("terms", nargs="*", help="Search keywords")
     p_tool.add_argument("--server", help="Filter by source/server (e.g. cli or mcp server name)")
     p_tool.add_argument("--danger", help="Filter by danger flag (runs-on-h, paid-api, live-write, desktop-control)")
@@ -100,58 +180,70 @@ def main(argv: list[str] | None = None) -> int:
     p_tool.add_argument("--rebuild", action="store_true")
     p_tool.add_argument("--json", action="store_true")
 
-    p_ctx = sub.add_parser("ctx", help="One-shot ~400-token session cold-start context pack")
+    p_ctx = parsers["ctx"]
     p_ctx.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Repo or directory path (default: .)")
-    p_ctx.add_argument("--max-chars", type=int, default=CTX_DEFAULT_MAX_CHARS, help="Max output chars (default: 2400)")
+    p_ctx.add_argument("--max-chars", type=int, default=None, help="Max output chars (default: 2400)")
     p_ctx.add_argument("--json", action="store_true")
 
-    p_map = sub.add_parser("map", help="Build/print incremental AST + shell codemap for fast script scanning")
-    p_map.add_argument("path", nargs="?", type=Path, default=Path("."), help="Repo or script directory (default: .)")
+    p_map = parsers["map"]
+    p_map.add_argument("path", nargs="?", type=Path, default=Path("."), help="Repo, script directory, or one .py/.sh file (default: .)")
     p_map.add_argument("--name", help="Custom map name (default: directory name)")
     p_map.add_argument("--print", dest="print_map", action="store_true", help="Print the compact codemap to stdout")
     p_map.add_argument("--max-chars", type=int, default=8000, help="Truncate printed map at N chars")
     p_map.add_argument("--install-hooks", action="store_true", help="Install git post-commit/post-merge auto-refresh hooks")
     p_map.add_argument("--json", action="store_true")
 
-    p_slice = sub.add_parser("slice", help="Extract a single function or class (+ imports) from a source file")
+    p_grep = parsers["grep"]
+    p_grep.add_argument("pattern", help="Regex (or literal text with -F)")
+    p_grep.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file (default: .)")
+    p_grep.add_argument("-i", "--ignore-case", action="store_true")
+    p_grep.add_argument("-F", "--fixed", action="store_true", help="Treat the pattern as literal text")
+    p_grep.add_argument("-g", "--glob", action="append", default=[], help="Only files matching this glob (repeatable), e.g. -g '*.py'")
+    p_grep.add_argument("-n", "--limit", type=int, default=40, help="Max lines shown in total (default: 40)")
+    p_grep.add_argument("--per-file", type=int, default=6, help="Max lines shown per file (default: 6)")
+    p_grep.add_argument("--no-symbols", action="store_true", help="Skip the enclosing function/class tag")
+    p_grep.add_argument("--json", action="store_true")
+
+    p_slice = parsers["slice"]
     p_slice.add_argument("file", type=Path, help="Source file (.py, .sh, .js, .ts)")
-    p_slice.add_argument("symbol", nargs="?", help="Function, class, or Class.method name")
+    p_slice.add_argument("symbols", nargs="*", metavar="symbol", help="Function, class, Class.method, or line range like 120-180 (several allowed)")
+    p_slice.add_argument("--callers", action="store_true", help="After the slice, list who uses each symbol in the repo")
     p_slice.add_argument("--list", dest="list_only", action="store_true", help="List all symbols in the file")
     p_slice.add_argument("--no-imports", action="store_true", help="Omit top-level imports header")
     p_slice.add_argument("--raw", action="store_true", help="Omit line numbers")
     p_slice.add_argument("--json", action="store_true")
 
-    p_diff = sub.add_parser("diff", help="Smart git diff skipping lockfiles/binaries and annotating Python AST symbols")
+    p_diff = parsers["diff"]
     p_diff.add_argument("base", nargs="?", help="Optional base revision/range (e.g. HEAD~1 or main)")
     p_diff.add_argument("--staged", action="store_true", help="Diff staged changes (--cached)")
-    p_diff.add_argument("--max-tokens", type=int, default=DIFF_DEFAULT_MAX_TOKENS, help="Max output tokens (default: 1200)")
+    p_diff.add_argument("--max-tokens", type=int, default=None, help="Max output tokens (default: 1200)")
     p_diff.add_argument("--repo", type=Path, default=Path("."), help="Repository path (default: .)")
     p_diff.add_argument("--json", action="store_true")
 
-    p_json = sub.add_parser("json", help="Compact JSON schema inference and sample pipe table")
+    p_json = parsers["json"]
     p_json.add_argument("file", nargs="?", default="-", help="JSON file path or '-' for stdin (default: stdin)")
-    p_json.add_argument("--rows", type=int, default=JSON_DEFAULT_ROWS, help="Sample rows to render (default: 3)")
-    p_json.add_argument("--max-cols", type=int, default=JSON_DEFAULT_MAX_COLS, help="Max table columns (default: 8)")
+    p_json.add_argument("--rows", type=int, default=None, help="Sample rows to render (default: 3)")
+    p_json.add_argument("--max-cols", type=int, default=None, help="Max table columns (default: 8)")
     p_json.add_argument("--json", action="store_true")
 
-    p_log = sub.add_parser("log", help="Strip ANSI/progress spam, dedupe lines & extract error windows")
+    p_log = parsers["log"]
     p_log.add_argument("file", nargs="?", default="-", help="Log file path or '-' for stdin (default: stdin)")
     p_log.add_argument("-c", "--context", type=int, default=12, help="Lines of context around each error hit")
     p_log.add_argument("-m", "--max-lines", type=int, default=80, help="Max output lines")
     p_log.add_argument("--json", action="store_true")
 
-    p_ports = sub.add_parser("ports", help="List listening TCP ports, top active processes & GPU busy snapshot")
-    p_ports.add_argument("--top", type=int, default=PORTS_DEFAULT_TOP_PROCS, help="Top N processes to show (default: 6)")
+    p_ports = parsers["ports"]
+    p_ports.add_argument("--top", type=int, default=None, help="Top N processes to show (default: 6)")
     p_ports.add_argument("--json", action="store_true")
 
-    p_media = sub.add_parser("media", help="Print 4-line ffprobe spec card + optional contact sheet & center crop")
+    p_media = parsers["media"]
     p_media.add_argument("file", type=Path, help="Media file path")
     p_media.add_argument("--sheet", type=Path, default=None, help="Output path for 4x4 contact sheet (.jpg)")
     p_media.add_argument("--crop", type=Path, default=None, help="Output path for 1:1 640x360 center crop (.png)")
     p_media.add_argument("--at", type=float, default=None, help="Timestamp in seconds for --crop (default: 35%% duration)")
     p_media.add_argument("--json", action="store_true")
 
-    p_guard = sub.add_parser("guard", help="Run a heavy command under a PEP-446-safe flock + nice/ionice/RAM guard")
+    p_guard = parsers["guard"]
     p_guard.add_argument("--lock", default="gpu_compute", help="Lock name (default: gpu_compute)")
     p_guard.add_argument("--lock-dir", type=Path, default=None, help="Directory for lock file (default: $XDG_RUNTIME_DIR/bag-locks or cache/locks)")
     p_guard.add_argument("--nice", type=int, default=15, help="CPU nice priority (default: 15)")
@@ -161,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
     p_guard.add_argument("--timeout", type=float, default=None, help="Max seconds to wait for lock/RAM")
     p_guard.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
-    p_fleet = sub.add_parser("fleet", help="Multi-machine fleet health, load picker & safe rsync")
+    p_fleet = parsers["fleet"]
     fsub = p_fleet.add_subparsers(dest="fleet_cmd", required=True)
     pf_st = fsub.add_parser("status", help="Show load, RAM, disk, and GPU across awake hosts")
     pf_st.add_argument("--json", action="store_true")
@@ -175,386 +267,560 @@ def main(argv: list[str] | None = None) -> int:
     pf_sy.add_argument("--apply", action="store_true", help="Actually transfer files (default is dry-run)")
     pf_sy.add_argument("--json", action="store_true")
 
-    p_scrub = sub.add_parser("scrub", help="Scan for leaked secrets/blocklist terms & clean reversible junk")
-    p_scrub.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory to scan (default: .)")
+    p_scrub = parsers["scrub"]
+    p_scrub.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file to scan (default: .)")
     p_scrub.add_argument("--blocklist", type=Path, default=None, help="Optional file of private terms to forbid")
     p_scrub.add_argument("--staged", action="store_true", help="Scan only git-staged files (for pre-commit hooks)")
+    p_scrub.add_argument("--strict", action="store_true", help="Also fail when a file could not be scanned (--staged always does)")
     p_scrub.add_argument("--clean-junk", action="store_true", help="List (or with --apply, remove) __pycache__/*.bak/*.swp")
     p_scrub.add_argument("--apply", action="store_true", help="Apply reversible junk cleanup (never deletes secrets)")
     p_scrub.add_argument("--json", action="store_true")
 
-    p_hooks = sub.add_parser("hooks", help="Manage automated git hooks (pre-commit scrub + post-commit map)")
+    p_hooks = parsers["hooks"]
     hsub = p_hooks.add_subparsers(dest="hooks_cmd", required=True)
     ph_in = hsub.add_parser("install", help="Install pre-commit scrub + post-commit/post-merge map hooks")
     ph_in.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Git repository path (default: .)")
     ph_in.add_argument("--json", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="Check index freshness, FTS5 status, broken symlinks, disk & fleet")
+    p_doc = parsers["doctor"]
     p_doc.add_argument("--no-fleet", action="store_true", help="Skip SSH fleet probe")
     p_doc.add_argument("--json", action="store_true")
 
-    p_ref = sub.add_parser("refresh", help="Incrementally refresh location, tool & FTS5 indexes")
+    p_ref = parsers["refresh"]
     p_ref.add_argument("--json", action="store_true")
 
-    p_bench = sub.add_parser("bench", help="Run reproducible local token & latency benchmark")
+    p_bench = parsers["bench"]
     p_bench.add_argument("--projects", type=int, default=80)
     p_bench.add_argument("--tools", type=int, default=120)
     p_bench.add_argument("--json", action="store_true")
 
-    p_init = sub.add_parser("init", help="Write starter config.json if not present")
+    p_init = parsers["init"]
     p_init.add_argument("--force", action="store_true")
 
-    args = ap.parse_args(argv)
-    cfg = load_config(args.config)
+    return ap
 
-    if args.cmd == "init":
-        target = args.config or CONFIG_PATH
-        if target.exists() and not args.force:
-            print(f"Config already exists: {target} (pass --force to overwrite)")
-            return 0
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
-        print(f"Wrote starter config: {target}")
+
+def _cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    import json
+
+    from .config import CONFIG_PATH, DEFAULT_CONFIG
+
+    target = args.config or CONFIG_PATH
+    if target.exists() and not args.force:
+        print(f"Config already exists: {target} (pass --force to overwrite)")
         return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote starter config: {target}")
+    return 0
 
-    if args.cmd == "refresh":
-        loc_doc = build_location_index(cfg)
-        tool_doc = build_tools_index(cfg)
-        summary = {
-            "locations_indexed": loc_doc["count"],
-            "locations_cached_skipped": loc_doc.get("cached", 0),
-            "locations_rescanned": loc_doc.get("scanned", 0),
-            "ssh_hosts_scanned": loc_doc.get("ssh_hosts_scanned", []),
-            "tools_indexed": tool_doc["count"],
-            "fts5": bool(loc_doc.get("fts5") and tool_doc.get("fts5")),
-        }
-        if args.json:
-            print(json.dumps(summary, indent=2))
-        else:
-            fts_tag = " + SQLite FTS5" if summary["fts5"] else ""
-            print(
-                f"Refreshed: {summary['locations_indexed']} locations "
-                f"({summary['locations_cached_skipped']} cached, {summary['locations_rescanned']} rescanned) "
-                f"+ {summary['tools_indexed']} tools{fts_tag}."
-            )
-        return 0
 
-    if args.cmd == "find":
-        doc = load_location_index(cfg, rebuild=args.rebuild)
-        hits = search_locations(doc, args.terms, kind=args.kind, host=args.host, limit=args.limit, use_fts=True)
-        _print_locations(hits, args.json)
-        return 0
+def _cmd_refresh(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .fleet_map import build_location_index
+    from .tool_index import build_tools_index
 
-    if args.cmd == "tool":
-        doc = load_tools_index(cfg, rebuild=args.rebuild)
-        hits = search_tools(
-            doc, args.terms, server=args.server, danger_only=args.danger, limit=args.limit, use_fts=True
+    loc_doc = build_location_index(cfg)
+    tool_doc = build_tools_index(cfg)
+    summary = {
+        "locations_indexed": loc_doc["count"],
+        "locations_cached_skipped": loc_doc.get("cached", 0),
+        "locations_rescanned": loc_doc.get("scanned", 0),
+        "ssh_hosts_scanned": loc_doc.get("ssh_hosts_scanned", []),
+        "tools_indexed": tool_doc["count"],
+        "fts5": bool(loc_doc.get("fts5") and tool_doc.get("fts5")),
+    }
+    if args.json:
+        _print_json(summary)
+    else:
+        fts_tag = " + SQLite FTS5" if summary["fts5"] else ""
+        print(
+            f"Refreshed: {summary['locations_indexed']} locations "
+            f"({summary['locations_cached_skipped']} cached, {summary['locations_rescanned']} rescanned) "
+            f"+ {summary['tools_indexed']} tools{fts_tag}."
         )
-        _print_tools(hits, args.json)
-        return 0
+    return 0
 
-    if args.cmd == "ctx":
-        res = build_context_pack(args.repo, max_chars=args.max_chars)
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            print(res["text"], end="")
-        return 0
 
-    if args.cmd == "map":
+def _cmd_find(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .fleet_map import load_location_index, search_locations
+
+    doc = load_location_index(cfg, rebuild=args.rebuild)
+    hits = search_locations(doc, args.terms, kind=args.kind, host=args.host, limit=ALL_HITS, use_fts=True)
+    _print_hits(hits, args.limit, args.terms, args.json, _show_location)
+    return 0
+
+
+def _cmd_tool(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .tool_index import load_tools_index
+    from .tool_search import search_tools
+
+    doc = load_tools_index(cfg, rebuild=args.rebuild)
+    hits = search_tools(
+        doc, args.terms, server=args.server, danger_only=args.danger, limit=ALL_HITS, use_fts=True
+    )
+    _print_hits(hits, args.limit, args.terms, args.json, _show_tool)
+    return 0
+
+
+def _cmd_ctx(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .ctx_pack import DEFAULT_MAX_CHARS, build_context_pack
+
+    if not args.repo.exists():
+        print(f"bag ctx: path not found: {args.repo}", file=sys.stderr)
+        return 2
+    max_chars = DEFAULT_MAX_CHARS if args.max_chars is None else args.max_chars
+    try:
+        res = build_context_pack(args.repo, max_chars=max_chars)
+    except (OSError, ValueError) as exc:
+        print(f"bag ctx: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        _print_json(res)
+    else:
+        print(res["text"], end="")
+    return 0
+
+
+def _cmd_grep(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .grep_compact import compact_grep
+
+    try:
+        res = compact_grep(
+            args.pattern, args.path, ignore_case=args.ignore_case, fixed=args.fixed, globs=args.glob,
+            limit=max(1, args.limit), per_file=max(1, args.per_file), symbols=not args.no_symbols,
+        )
+    except FileNotFoundError as exc:
+        print(f"Path not found: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if args.json:
+        _print_json({k: v for k, v in res.items() if k != "text"})
+    else:
+        print(res["text"], end="")
+    return 0 if res["total_hits"] else 1
+
+
+def _cmd_map(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .repo_map import build_repo_map, install_git_hooks
+
+    if not args.path.exists():
+        print(f"bag map: path not found: {args.path}", file=sys.stderr)
+        return 2
+    try:
         res = build_repo_map(args.path, name=args.name)
-        hooks = install_git_hooks(args.path) if args.install_hooks else []
-        if args.json:
-            out = {k: v for k, v in res.items() if k != "text"}
-            out["hooks_installed"] = hooks
-            print(json.dumps(out, indent=2))
-        elif args.print_map:
-            print(res["text"][: args.max_chars])
-        else:
-            print(
-                f"Codemap {res['name']}: {res['files_total']} files "
-                f"({res['parsed']} parsed, {res['cached']} mtime-cached, {res['chars']} chars) -> {res['map_file']}"
-            )
-            if hooks:
-                print("Installed git hooks:", ", ".join(hooks))
-        return 0
-
-    if args.cmd == "slice":
-        if not args.file.is_file():
-            print(f"File not found: {args.file}", file=sys.stderr)
-            return 1
-        if args.list_only or not args.symbol:
-            syms = list_symbols(args.file)
-            if args.json:
-                print(json.dumps(syms, indent=2))
-            else:
-                for s in syms:
-                    print(f"{s['start']:4d}-{s['end']:<4d} [{s['kind']:6s}] {s['name']}")
-                if not syms:
-                    print(f"No symbols detected in {args.file}")
-            return 0
-        res = slice_symbol(
-            args.file,
-            args.symbol,
-            include_imports=not args.no_imports,
-            numbered=not args.raw,
+    except (OSError, ValueError) as exc:
+        print(f"bag map: {exc}", file=sys.stderr)
+        return 2
+    problems: list[str] = []
+    hooks = install_git_hooks(args.path, problems=problems) if args.install_hooks else []
+    for problem in problems:
+        print(f"bag map: {problem}", file=sys.stderr)
+    if args.json:
+        out = {k: v for k, v in res.items() if k != "text"}
+        out["hooks_installed"] = hooks
+        out["hook_problems"] = problems
+        _print_json(out)
+    elif args.print_map or not res["map_file"]:
+        text = res["text"]
+        if len(text) > args.max_chars:
+            text = text[: args.max_chars].rsplit("\n", 1)[0] + f"\n# truncated at {args.max_chars} of {len(text)} chars (raise --max-chars)\n"
+        print(text, end="")
+    else:
+        print(
+            f"Codemap {res['name']}: {res['files_total']} files "
+            f"({res['parsed']} parsed, {res['cached']} mtime-cached, {res['chars']} chars) -> {res['map_file']}"
         )
-        if args.json:
-            print(json.dumps(res, indent=2))
-            return 0 if res["found"] else 1
-        if not res["found"]:
-            avail = ", ".join(res.get("available") or [])
-            print(f"Symbol '{args.symbol}' not found in {args.file}. Available: {avail}", file=sys.stderr)
-            return 1
-        print(res["text"], end="")
-        return 0
+        if hooks:
+            print("Installed git hooks:", ", ".join(hooks))
+    return 1 if problems else 0
 
-    if args.cmd == "diff":
-        res = smart_diff(args.repo, base=args.base, staged=args.staged, max_tokens=args.max_tokens)
-        if args.json:
-            print(json.dumps(res, indent=2))
-            return 1 if res.get("error") else 0
-        if res.get("error"):
-            print(f"bag diff error: {res['error']}", file=sys.stderr)
-            return 1
-        print(res["text"], end="")
-        return 0
 
-    if args.cmd == "json":
-        if args.file == "-":
-            raw = sys.stdin.read()
-        else:
-            p = Path(args.file)
-            if not p.is_file():
-                print(f"JSON file not found: {p}", file=sys.stderr)
-                return 1
-            raw = p.read_text(encoding="utf-8", errors="ignore")
-        try:
-            res = peek_json(raw, rows=args.rows, max_cols=args.max_cols)
-        except ValueError as exc:
-            print(f"Invalid JSON: {exc}", file=sys.stderr)
-            return 1
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            print(res["text"], end="")
-        return 0
+def _cmd_slice(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    import re
 
-    if args.cmd == "log":
-        if args.file == "-":
-            raw = sys.stdin.read()
-        else:
-            p = Path(args.file)
-            if not p.is_file():
-                print(f"Log file not found: {p}", file=sys.stderr)
-                return 1
-            raw = p.read_text(encoding="utf-8", errors="ignore")
-        res = compact_log(raw, context=args.context, max_lines=args.max_lines)
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            print(
-                f"# bag log [{res['mode']}] {res['raw_lines']} -> {res['kept_lines']} lines "
-                f"({res['raw_tokens']:,} -> {res['compact_tokens']:,} tokens, {res['saved_pct']}% saved)"
-            )
-            if res["text"]:
-                print(res["text"], end="")
-        return 0
+    from .slicer import list_symbols, secret_error, slice_lines, slice_many, slice_symbol
 
-    if args.cmd == "ports":
-        res = build_ports_map(top=args.top)
+    if not args.file.is_file():
+        print(f"File not found: {args.file}", file=sys.stderr)
+        return 1
+    if args.list_only or not args.symbols:
+        syms = list_symbols(args.file)
+        refused = secret_error(args.file)
         if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            print(res["text"], end="")
-        return 0
-
-    if args.cmd == "media":
-        res = inspect_media(args.file, sheet_out=args.sheet, crop_out=args.crop, at_sec=args.at)
-        if args.json:
-            print(json.dumps(res, indent=2))
-            return 1 if res.get("error") else 0
-        if res.get("text"):
-            print(res["text"], end="")
-        if res.get("error"):
-            print(f"bag media error: {res['error']}", file=sys.stderr)
-            return 1
-        return 0
-
-    if args.cmd == "guard":
-        cmd = list(args.command)
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
-        if not cmd:
-            print("Usage: bag guard [--lock NAME] [--min-free-mb N] -- <command...>", file=sys.stderr)
+            _print_json(syms)
+        if refused:
+            print(refused, file=sys.stderr)
             return 2
-        return run_guarded(
-            cmd,
-            lock_name=args.lock,
-            lock_dir=args.lock_dir,
-            timeout_sec=args.timeout,
-            nice_level=None if args.no_nice else args.nice,
-            idle_io=not args.no_ionice,
-            min_free_mb=args.min_free_mb,
-        )
-
-    if args.cmd == "fleet":
-        if args.fleet_cmd == "status":
-            rows = probe_fleet(cfg)
-            if args.json:
-                print(json.dumps(rows, indent=2))
-            else:
-                for r in rows:
-                    if not r.get("online"):
-                        print(f"[OFFLINE] {r['host']} (skipped)")
-                        continue
-                    gpu = f" | GPU: {r['gpu']}" if r.get("gpu") else ""
-                    data = f" | /data {r['data_disk_pct']}%" if r.get("data_disk_pct") is not None else ""
-                    print(
-                        f"[ONLINE ] {r['host']}: load {r['load1']}/{r['cpus']}c "
-                        f"| free RAM {r['mem_avail_mb']} MB | / {r['root_disk_pct']}%{data}{gpu}"
-                    )
-            return 0
-        if args.fleet_cmd == "pick":
-            rows = probe_fleet(cfg)
-            best = pick_best_host(rows, min_free_mb=args.min_free_mb)
-            if args.json:
-                print(json.dumps({"best": best, "fleet": rows}, indent=2))
-            elif best:
-                print(f"{best['host']} (load {best['load1']}/{best['cpus']}c, free RAM {best['mem_avail_mb']} MB)")
-            else:
-                print("No online host found.")
-                return 1
-            return 0
-        if args.fleet_cmd == "sync":
-            res = sync_to_fleet(args.src, args.dest, cfg, apply=args.apply, hosts=args.host)
-            if args.json:
-                print(json.dumps(res, indent=2))
-            else:
-                mode = "APPLIED" if args.apply else "DRY-RUN"
-                for row in res:
-                    st = "OK" if row["ok"] else f"FAIL({row['returncode']})"
-                    print(f"[{mode}] {row['host']}: {st}" + (f" — {row['stderr']}" if row["stderr"] else ""))
-                if not res:
-                    print("No ssh_hosts configured in config.json.")
-            return 0
-
-    if args.cmd == "scrub":
-        terms = load_blocklist(args.blocklist)
-        rep = scrub_directory(args.path, blocklist=terms, staged=args.staged)
-        clean_rep = None
-        if args.clean_junk and args.staged:
-            print("Notice: --clean-junk is skipped in --staged mode.", file=sys.stderr)
-        elif args.clean_junk and rep["junk_paths"]:
-            clean_rep = clean_junk(args.path, rep["junk_paths"], apply=args.apply)
         if args.json:
-            out = dict(rep)
-            if clean_rep is not None:
-                out["junk_cleanup"] = clean_rep
-            print(json.dumps(out, indent=2))
-        else:
-            if rep.get("error"):
-                print(f"Scrub failed in {rep['root']}: {rep['error']}", file=sys.stderr)
-                return 2
-            scope = "staged files" if args.staged else "files"
-            print(
-                f"Scrubbed {rep['files_scanned']} {scope} in {rep['root']}: "
-                f"{len(rep['secret_hits'])} secret hits, {len(rep['junk_paths'])} junk items, "
-                f"{len(rep['large_files'])} large files."
-            )
-            for h in rep["secret_hits"]:
-                loc = f"{h['file']}:{h['line']}" if h["line"] else h["file"]
-                print(f"  [SECRET:{h['rule']}] {loc} ({h['snippet']})")
-            if clean_rep is not None:
-                tag = "REMOVED" if clean_rep["applied"] else "WOULD REMOVE (pass --apply)"
-                print(f"  [JUNK {tag}] {clean_rep['count']} item(s)")
-        return 0 if rep["clean"] else 2
-
-    if args.cmd == "hooks":
-        if args.hooks_cmd == "install":
-            installed = install_all_hooks(args.repo)
-            if args.json:
-                print(json.dumps({"repo": str(args.repo.resolve()), "installed": installed}, indent=2))
-            elif installed:
-                print(f"Installed git hooks in {args.repo.resolve()}: {', '.join(installed)}")
-            else:
-                print(f"No new hooks installed in {args.repo.resolve()} (not a git repo or already installed).")
             return 0
-
-    if args.cmd == "doctor":
-        rep = run_doctor(cfg, check_fleet=not args.no_fleet)
-        if args.json:
-            print(json.dumps(rep, indent=2))
-        else:
-            def _fmt_idx(info: dict) -> str:
-                if not info["exists"]:
-                    return "MISSING"
-                if info.get("corrupt"):
-                    return "CORRUPT"
-                if info.get("stale"):
-                    return f"STALE ({info['count']} items, age={info['age_hours']}h)"
-                return f"OK ({info['count']} items, age={info['age_hours']}h)"
-
-            status = "HEALTHY" if rep["healthy"] else f"{len(rep['warnings'])} WARNING(S)"
-            loc = rep["locations_index"]
-            tl = rep["tools_index"]
-            fts = rep["fts5"]
-            if not fts["exists"]:
-                fts_detail = "not built"
-            elif fts.get("corrupt"):
-                fts_detail = "CORRUPT"
-            else:
-                missing = [t for t in ("loc_fts", "tool_fts") if t not in (fts.get("tables") or [])]
-                tags = []
-                if missing:
-                    tags.append(f"missing {','.join(missing)}")
-                if fts.get("stale"):
-                    tags.append("STALE")
-                extra = f" [{'; '.join(tags)}]" if tags else ""
-                fts_detail = f"search.db {fts['size_kb']} KB{extra}"
-            print(f"Bag of Tricks Doctor: {status}")
-            print(f"  Locations index : {_fmt_idx(loc)}")
-            print(f"  Tools index     : {_fmt_idx(tl)}")
-            print(f"  SQLite FTS5     : {'supported' if fts['supported'] else 'unavailable'} ({fts_detail})")
-            for d in rep["disks"]:
-                flag = " [WARN]" if d["warn"] else ""
-                print(f"  Disk {d['mount']:<10s} : {d['used_pct']}% used ({d['free_gb']} GB free){flag}")
-            if rep["broken_symlinks"]:
-                print(f"  Broken symlinks : {len(rep['broken_symlinks'])}")
-            for w in rep["warnings"]:
-                print(f"  [!] {w}")
-        return 0 if rep["healthy"] else 1
-
-    if args.cmd == "bench":
-        res = run_benchmark(num_projects=args.projects, num_tools=args.tools)
-        if args.json:
-            print(json.dumps(res, indent=2))
-        else:
-            fts_tag = "SQLite FTS5" if res.get("fts5_enabled") else "JSON"
-            print(f"Benchmark ({res['projects']} projects, {res['tools']} tools, engine={fts_tag}):")
-            print(
-                f"  Blind search + full schema dump : {res['naive_total_tokens']:,} tokens "
-                f"({res['naive_walk_ms']} ms walk)"
-            )
-            print(
-                f"  Bag of Tricks (find + tool)     : {res['bag_total_tokens']:,} tokens "
-                f"({res['bag_incremental_refresh_ms']} ms mtime refresh, {res['bag_query_ms']} ms query)"
-            )
-            print(
-                f"  Discovery token reduction       : {res['token_reduction_pct']}% saved "
-                f"({res['cached_skipped']}/{res['projects']} folders skipped via mtime cache)"
-            )
-            print(
-                f"  AST symbol slice (bag slice)    : {res['slice_full_tokens']:,} -> {res['slice_tokens']:,} tokens "
-                f"({res['slice_saved_pct']}% saved)"
-            )
-            print(
-                f"  Log compactor (bag log)         : {res['log_raw_tokens']:,} -> {res['log_compact_tokens']:,} tokens "
-                f"({res['log_saved_pct']}% saved)"
-            )
+        for s in syms:
+            print(f"{s['start']:4d}-{s['end']:<4d} [{s['kind']:6s}] {s['name']}")
+        if not syms:
+            print(f"No symbols detected in {args.file}")
         return 0
 
+    line_range = re.compile(r"(\d+)-(\d+)")
+    numbered = not args.raw
+    first_range = line_range.fullmatch(args.symbols[0])
+    if len(args.symbols) > 1:
+        res = slice_many(args.file, args.symbols, include_imports=not args.no_imports, numbered=numbered)
+        names = [s["name"] for s in res["symbols"] if s["kind"] != "lines"]
+    elif first_range:
+        res = slice_lines(args.file, int(first_range[1]), int(first_range[2]), numbered=numbered)
+        names = []
+    else:
+        res = slice_symbol(args.file, args.symbols[0], include_imports=not args.no_imports, numbered=numbered)
+        names = [res["symbol"]] if res["found"] else []
+    if res.get("error"):
+        if args.json:
+            _print_json(res)
+        print(res["error"], file=sys.stderr)
+        return 2
+    missing = res.get("missing") or []
+    code = 0 if res["found"] and not missing else 1
+
+    callers: list[dict] = []
+    if args.callers and names:
+        from .refs import find_refs
+
+        root = _repo_root_of(args.file)
+        callers = [find_refs(name, root) for name in names]
+
+    if args.json:
+        if args.callers:
+            res["callers"] = [{k: v for k, v in c.items() if k != "text"} for c in callers]
+        _print_json(res)
+        return code
+    if res["found"]:
+        print(res["text"], end="")
+    if code:
+        wanted = ", ".join(missing or args.symbols)
+        avail = ", ".join(res.get("available") or [s["name"] for s in list_symbols(args.file)[:25]])
+        print(f"Symbol '{wanted}' not found in {args.file}. Available: {avail}", file=sys.stderr)
+    for c in callers:
+        print(f"\n# --- callers of {c['symbol']} ---\n{c['text']}", end="")
+    return code
+
+
+def _cmd_diff(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .diff_smart import DEFAULT_MAX_TOKENS, smart_diff
+
+    max_tokens = DEFAULT_MAX_TOKENS if args.max_tokens is None else args.max_tokens
+    res = smart_diff(args.repo, base=args.base, staged=args.staged, max_tokens=max_tokens)
+    if args.json:
+        _print_json(res)
+        return 1 if res.get("error") else 0
+    if res.get("error"):
+        print(f"bag diff error: {res['error']}", file=sys.stderr)
+        return 1
+    print(res["text"], end="")
+    return 0
+
+
+def _cmd_json(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .json_peek import DEFAULT_MAX_COLS, DEFAULT_ROWS, peek_json
+
+    raw = _read_input(args.file, "JSON")
+    if raw is None:
+        return 1
+    rows = DEFAULT_ROWS if args.rows is None else args.rows
+    max_cols = DEFAULT_MAX_COLS if args.max_cols is None else args.max_cols
+    try:
+        res = peek_json(raw, rows=rows, max_cols=max_cols)
+    except ValueError as exc:
+        print(f"Invalid JSON: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        _print_json(res)
+    else:
+        print(res["text"], end="")
+    return 0
+
+
+def _cmd_log(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .log_compact import compact_log
+
+    raw = _read_input(args.file, "Log")
+    if raw is None:
+        return 1
+    res = compact_log(raw, context=args.context, max_lines=args.max_lines)
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"# bag log [{res['mode']}] {res['raw_lines']} -> {res['kept_lines']} lines "
+            f"({res['raw_tokens']:,} -> {res['compact_tokens']:,} tokens, {res['saved_pct']}% saved)"
+        )
+        if res["text"]:
+            print(res["text"], end="")
+    return 0
+
+
+def _cmd_ports(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .ports_map import DEFAULT_TOP_PROCS, build_ports_map
+
+    res = build_ports_map(top=DEFAULT_TOP_PROCS if args.top is None else args.top)
+    if args.json:
+        _print_json(res)
+    else:
+        print(res["text"], end="")
+    return 0
+
+
+def _cmd_media(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .media_card import inspect_media
+
+    res = inspect_media(args.file, sheet_out=args.sheet, crop_out=args.crop, at_sec=args.at)
+    if args.json:
+        _print_json(res)
+        return 1 if res.get("error") else 0
+    if res.get("text"):
+        print(res["text"], end="")
+    if res.get("error"):
+        print(f"bag media error: {res['error']}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_guard(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .guard import run_guarded
+
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Usage: bag guard [--lock NAME] [--min-free-mb N] -- <command...>", file=sys.stderr)
+        return 2
+    return run_guarded(
+        cmd,
+        lock_name=args.lock,
+        lock_dir=args.lock_dir,
+        timeout_sec=args.timeout,
+        nice_level=None if args.no_nice else args.nice,
+        idle_io=not args.no_ionice,
+        min_free_mb=args.min_free_mb,
+    )
+
+
+def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .fleet_ops import pick_best_host, probe_fleet, sync_to_fleet
+
+    if args.fleet_cmd == "status":
+        rows = probe_fleet(cfg)
+        if args.json:
+            _print_json(rows)
+        else:
+            for r in rows:
+                if not r.get("online"):
+                    print(f"[OFFLINE] {r['host']} (skipped)")
+                    continue
+                gpu = f" | GPU: {r['gpu']}" if r.get("gpu") else ""
+                data = f" | /data {r['data_disk_pct']}%" if r.get("data_disk_pct") is not None else ""
+                print(
+                    f"[ONLINE ] {r['host']}: load {r['load1']}/{r['cpus']}c "
+                    f"| free RAM {r['mem_avail_mb']} MB | / {r['root_disk_pct']}%{data}{gpu}"
+                )
+        return 0
+    if args.fleet_cmd == "pick":
+        rows = probe_fleet(cfg)
+        best = pick_best_host(rows, min_free_mb=args.min_free_mb)
+        if best and not best.get("meets_min", True):
+            print(
+                f"warning: no awake host has {args.min_free_mb} MB free RAM and room on /; "
+                f"{best['host']} is only the best of the rest",
+                file=sys.stderr,
+            )
+        if args.json:
+            _print_json({"best": best, "fleet": rows})
+        elif best:
+            print(f"{best['host']} (load {best['load1']}/{best['cpus']}c, free RAM {best['mem_avail_mb']} MB)")
+        else:
+            print("No online host found.")
+            return 1
+        return 0
+    if args.fleet_cmd == "sync":
+        try:
+            res = sync_to_fleet(args.src, args.dest, cfg, apply=args.apply, hosts=args.host)
+        except (OSError, RuntimeError) as exc:
+            print(f"bag fleet sync: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(res)
+        else:
+            mode = "APPLIED" if args.apply else "DRY-RUN"
+            for row in res:
+                st = "OK" if row["ok"] else f"FAIL({row['returncode']})"
+                print(f"[{mode}] {row['host']}: {st}" + (f" — {row['stderr']}" if row["stderr"] else ""))
+            if not res:
+                print("No ssh_hosts configured in config.json.")
+        return 1 if any(not row["ok"] for row in res) else 0
     return 1
+
+
+def _cmd_scrub(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .secret_scrub import clean_junk, load_blocklist, scrub_directory
+
+    try:
+        terms = load_blocklist(args.blocklist)
+    except OSError as exc:
+        print(f"bag scrub: {exc}", file=sys.stderr)
+        return 2
+    rep = scrub_directory(args.path, blocklist=terms, staged=args.staged, strict=args.strict)
+    if rep.get("error"):
+        print(f"Scrub failed in {rep['root']}: {rep['error']}", file=sys.stderr)
+        if args.json:
+            _print_json(rep)
+        return 2
+    clean_rep = None
+    if args.clean_junk and args.staged:
+        print("Notice: --clean-junk is skipped in --staged mode.", file=sys.stderr)
+    elif args.clean_junk and rep["junk_paths"]:
+        clean_rep = clean_junk(args.path, rep["junk_paths"], apply=args.apply)
+    if args.json:
+        out = dict(rep)
+        if clean_rep is not None:
+            out["junk_cleanup"] = clean_rep
+        _print_json(out)
+    else:
+        scope = "staged files" if args.staged else "files"
+        print(
+            f"Scrubbed {rep['files_scanned']} {scope} in {rep['root']}: "
+            f"{len(rep['secret_hits'])} secret hits, {len(rep['junk_paths'])} junk items, "
+            f"{len(rep['large_files'])} large files, {len(rep['unscanned'])} unscanned."
+        )
+        for h in rep["secret_hits"]:
+            loc = f"{h['file']}:{h['line']}" if h["line"] else h["file"]
+            print(f"  [SECRET:{h['rule']}] {loc} ({h['snippet']})")
+        for u in rep["unscanned"]:
+            print(f"  [UNSCANNED] {u['file']} ({u['reason']})")
+        if clean_rep is not None:
+            tag = "REMOVED" if clean_rep["applied"] else "WOULD REMOVE (pass --apply)"
+            print(f"  [JUNK {tag}] {clean_rep['count']} item(s)")
+    return 0 if rep["clean"] else 2
+
+
+def _cmd_hooks(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .hooks_doctor import install_all_hooks
+
+    problems: list[str] = []
+    installed = install_all_hooks(args.repo, problems=problems)
+    repo = args.repo.resolve()
+    if args.json:
+        _print_json({"repo": str(repo), "installed": installed, "problems": problems})
+    elif installed:
+        print(f"Installed git hooks in {repo}: {', '.join(installed)}")
+    elif not problems:
+        print(f"No new hooks installed in {repo} (not a git repo or already installed).")
+    for problem in problems:
+        print(f"bag hooks: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def _cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .hooks_doctor import run_doctor
+
+    rep = run_doctor(cfg, check_fleet=not args.no_fleet)
+    if args.json:
+        _print_json(rep)
+    else:
+        def _fmt_idx(info: dict) -> str:
+            if not info["exists"]:
+                return "MISSING"
+            if info.get("corrupt"):
+                return "CORRUPT"
+            if info.get("stale"):
+                return f"STALE ({info['count']} items, age={info['age_hours']}h)"
+            return f"OK ({info['count']} items, age={info['age_hours']}h)"
+
+        status = "HEALTHY" if rep["healthy"] else f"{len(rep['warnings'])} WARNING(S)"
+        loc = rep["locations_index"]
+        tl = rep["tools_index"]
+        fts = rep["fts5"]
+        if not fts["exists"]:
+            fts_detail = "not built"
+        elif fts.get("corrupt"):
+            fts_detail = "CORRUPT"
+        else:
+            missing = [t for t in ("loc_fts", "tool_fts") if t not in (fts.get("tables") or [])]
+            tags = []
+            if missing:
+                tags.append(f"missing {','.join(missing)}")
+            if fts.get("stale"):
+                tags.append("STALE")
+            extra = f" [{'; '.join(tags)}]" if tags else ""
+            fts_detail = f"search.db {fts['size_kb']} KB{extra}"
+        print(f"Bag of Tricks Doctor: {status}")
+        print(f"  Locations index : {_fmt_idx(loc)}")
+        print(f"  Tools index     : {_fmt_idx(tl)}")
+        print(f"  SQLite FTS5     : {'supported' if fts['supported'] else 'unavailable'} ({fts_detail})")
+        for d in rep["disks"]:
+            flag = " [WARN]" if d["warn"] else ""
+            print(f"  Disk {d['mount']:<10s} : {d['used_pct']}% used ({d['free_gb']} GB free){flag}")
+        if rep["broken_symlinks"]:
+            print(f"  Broken symlinks : {len(rep['broken_symlinks'])}")
+        for w in rep["warnings"]:
+            print(f"  [!] {w}")
+    return 0 if rep["healthy"] else 1
+
+
+def _cmd_bench(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    from .bench import run_benchmark
+
+    res = run_benchmark(num_projects=args.projects, num_tools=args.tools)
+    if args.json:
+        _print_json(res)
+    else:
+        fts_tag = "SQLite FTS5" if res.get("fts5_enabled") else "JSON"
+        print(f"Benchmark ({res['projects']} projects, {res['tools']} tools, engine={fts_tag}):")
+        print(
+            f"  Blind search + full schema dump : {res['naive_total_tokens']:,} tokens "
+            f"({res['naive_walk_ms']} ms walk)"
+        )
+        print(
+            f"  Bag of Tricks (find + tool)     : {res['bag_total_tokens']:,} tokens "
+            f"({res['bag_incremental_refresh_ms']} ms mtime refresh, {res['bag_query_ms']} ms query)"
+        )
+        print(
+            f"  Discovery token reduction       : {res['token_reduction_pct']}% saved "
+            f"({res['cached_skipped']}/{res['projects']} folders skipped via mtime cache)"
+        )
+        print(
+            f"  AST symbol slice (bag slice)    : {res['slice_full_tokens']:,} -> {res['slice_tokens']:,} tokens "
+            f"({res['slice_saved_pct']}% saved)"
+        )
+        print(
+            f"  Log compactor (bag log)         : {res['log_raw_tokens']:,} -> {res['log_compact_tokens']:,} tokens "
+            f"({res['log_saved_pct']}% saved)"
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = _build_parser(argv)
+    args, extra = ap.parse_known_args(argv)
+    command = args.bag_command
+    if command == "slice" and not any(e.startswith("-") for e in extra):
+        args.symbols += extra  # older argparse drops symbols typed after an option
+    elif extra:
+        ap.error(f"unrecognized arguments: {' '.join(extra)}")
+
+    cfg: dict[str, Any] = {}
+    # `init` creates the file; a --config given to any other command must be usable.
+    if command in NEEDS_CONFIG or (args.config is not None and command != "init"):
+        from .config import load_config
+
+        try:
+            cfg = load_config(args.config)
+        except (OSError, ValueError) as exc:
+            print(f"bag: {exc}", file=sys.stderr)
+            return 2
+
+    if command in PLUGINS:
+        return _plugin(command).cli_run(args)
+    return globals()[f"_cmd_{command}"](args, cfg)
 
 
 if __name__ == "__main__":

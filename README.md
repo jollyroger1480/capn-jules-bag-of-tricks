@@ -1,4 +1,4 @@
-# Cap'n Jules' Bag of Tricks (v2.1)
+# Cap'n Jules' Bag of Tricks (v2.2)
 
 ![Cap'n Jules' Bag of Tricks](media/hero_pirate_bag_banner.png)
 
@@ -34,11 +34,18 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 
 | Command | What it does |
 |---|---|
+| `bag grep <pattern> [path]` | Content search with hits grouped per file, tagged with the enclosing function or class, and capped (`-n` total, `--per-file`). `-F` for literal text, `-i` to ignore case, `-g '*.py'` to filter files. |
+| `bag refs <symbol> [path]` | Where a symbol is defined and who uses it, by file and enclosing function. |
+| `bag tree [dir]` | Directory tree with file counts and sizes. `-d` sets the depth, `-n` caps the lines, `--dirs-only` hides files. |
+| `bag outline <file>` | Structure of one file: Markdown headings, YAML/TOML/JSON keys, or code symbols, with line numbers. |
+| `bag csv <file \| ->` | Column profile and sample rows of a CSV or TSV (`-r` rows, `--max-cols`, `--max-cell`). |
+| `bag recent [dir]` | What changed lately: uncommitted paths and last commits. `--mtime` adds files modified in the last `--days` (default 3). |
+| `bag run -- <cmd>` | Runs a command, prints the exit code, errors, and last lines (`--tail`), and keeps the full output in a log file. Passes the exit code through; `--timeout` kills the whole process group. |
 | `bag find <words>` | Sub-millisecond SQLite FTS5 search over local projects, AI model folders, static paths, and parallel SSH hosts. |
 | `bag tool <words>` | Stemmed BM25 search across local CLIs (`~/bin`, `~/scripts`, `~/.local/bin`) and MCP wrapper folders, stamped with static danger flags. |
 | `bag ctx [repo]` | Single ~400-token cold-start pack: branch, dirty/untracked counts, top 12 changed paths, last 5 commits, detected test command, README lead, and trimmed codemap. |
-| `bag map [dir]` | Incremental `(mtime_ns, size)` AST and shell codemap listing docstrings, CLI flags, subcommands, public signatures, and hazard tags. |
-| `bag slice <file> <symbol>` | Pulls one Python function, class, or `Class.method` with imports and line numbers instead of reading the whole file. Includes `--list` and shell/JS fallback. |
+| `bag map [dir \| file]` | Incremental `(mtime_ns, size)` AST and shell codemap listing docstrings, CLI flags, subcommands, public signatures, and hazard tags. Point it at one `.py` or `.sh` file to list every public def in it; nothing is written to the cache. |
+| `bag slice <file> <symbol...>` | Pulls Python functions, classes, `Class.method`, or a line range like `120-180`, with imports and line numbers, instead of reading the whole file. Name several at once. `--callers` adds who uses each symbol in the repo. Includes `--list` and shell/JS/TS fallback. |
 | `bag diff [base] [--staged]` | Strips binaries, lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `poetry.lock`, `uv.lock`), minified bundles, and `.map` files, maps Python hunks to enclosing AST symbols, and caps tokens with `--max-tokens`. |
 | `bag json [file \| -]` | Infers a compact schema, reports raw vs peek token savings, and prints arrays of dicts (or top-level lists like `entries`, `tools`, `items`) as a pipe table capped at 48 chars per cell. |
 | `bag log [file \| -]` | Strips ANSI escapes and `\r` progress bars, collapses repeated lines with `(xN)`, and keeps `±context` lines around actual errors and tracebacks. |
@@ -46,11 +53,30 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | `bag media <file>` | Prints a 4-line `ffprobe` spec card (resolution, CFR/VFR FPS, codec, profile@level, H.264 Annex A bitrate check, color/pix_fmt, duration, size, audio, subtitle languages), plus optional `--sheet OUT.jpg` (4x4 grid) and `--crop OUT.png [--at SEC]`. |
 | `bag guard [opts] -- <cmd>` | Holds a `flock` mutex in the parent across `subprocess.run()` (avoiding Python 3 PEP 446 `O_CLOEXEC` lock drops), applies `nice -n 15` and `ionice -c 3`, and waits for `--min-free-mb` RAM. |
 | `bag fleet status \| pick \| sync` | Probes awake SSH hosts in parallel, picks the quietest box with `pick`, and runs dry-run-first `rsync` (`--apply` to transfer) that excludes secrets and caches. |
-| `bag scrub [dir]` | Pre-commit secret and custom blocklist scanner (redacted output, non-zero exit) plus `--clean-junk` for `__pycache__`, `*.bak`, and `*.swp`. |
-| `bag hooks install [repo]` | Installs idempotent `pre-commit` (`bag scrub --staged .`) and `post-commit`/`post-merge` (background `bag map`) git hooks. |
+| `bag scrub [path]` | Pre-commit secret and custom blocklist scanner (redacted output, non-zero exit) plus `--clean-junk` for `__pycache__`, `*.bak`, and `*.swp`. Files it could not scan (too big, unreadable) are always listed; they fail the scan with `--staged` or `--strict`. End a line with `bag-scrub: allow` to accept a deliberate fake. |
+| `bag hooks install [repo]` | Installs idempotent `pre-commit` (`bag scrub --staged .`) and `post-commit`/`post-merge` (background `bag map`) git hooks. A hook that is a symlink or not a shell script is left alone, named in the output, and makes the command exit 1. |
 | `bag doctor` | Checks index freshness, FTS5 support, broken symlinks in tool dirs, >85% disk warnings, and fleet reachability. |
 | `bag refresh` | Incrementally refreshes locations (parallel SSH), tools, and `search.db`. |
 | `bag bench` | Runs the local token and latency benchmark on your own hardware. |
+
+`python3 -m bag_of_tricks <command>` works too. Most commands take `--json`. `bag find` and `bag tool` return a plain list there, up to `--limit` hits.
+
+### Which command when
+
+| You want to | Use |
+|---|---|
+| Start work in a repo | `bag ctx .` |
+| See what changed lately | `bag recent` |
+| Find a project, a model folder, or a script | `bag find`, `bag tool` |
+| Find text in files | `bag grep` |
+| Find who uses a function | `bag refs`, or `bag slice --callers` |
+| See the layout of a folder | `bag tree` |
+| See what is inside one file | `bag outline`, or `bag map` for a script |
+| Read part of a file | `bag slice file.py name` or `bag slice file.py 120-180` |
+| Look at data | `bag json`, `bag csv` |
+| Run a build or test without the noise | `bag run -- <cmd>` |
+| Read a log you already have | `bag log` |
+| Review changes, then check for leaks | `bag diff`, `bag scrub .` |
 
 ### Static danger flags (never runs `-h`)
 
@@ -68,6 +94,24 @@ The tool indexer parses Python with `ast` and shell scripts with regex. It never
 ### H.264 level checks (`bag media`)
 
 `bag media` checks stream bitrate against ITU-T H.264 Annex A Table A-1 caps relative to High profile: Main/Baseline/Extended at 0.8x, High at 1.0x, High 10 at 2.4x, and High 4:2:2 / 4:4:4 at 3.2x. It skips cleanly when `level <= 0` (such as ffprobe's `-99`) or `bit_rate` is non-numeric, and reports `WARN` rather than `FAIL` on container-level bitrate fallbacks.
+
+## Security notes
+
+An agent runs `bag` on repos it did not write and prints the result into a chat. `bag_of_tricks/safety.py` holds the guards for that:
+
+- **Secret files stay closed.** `.env`, private keys, credential files, and their backup copies (`.env.bak`, `id_rsa~`) are skipped by `bag grep` and left out of `bag tree` and `bag recent`. `slice`, `csv`, and `outline` refuse to open one and exit 2. `bag diff` shows that such a file changed, but not its content. `bag fleet sync` never copies them.
+- **Output is redacted.** Every command that prints file content, command output, or commit messages masks known key and token shapes, and private keys from BEGIN to END. `bag run` also redacts the log it keeps.
+- **A hostile repo's git config is defused.** `ctx`, `diff`, `recent`, `tree`, and `scrub --staged` switch off the programs a repo can name in its own `.git/config`: fsmonitor, hooks, diff and textconv drivers, clean/smudge filters, gpg, and fetch transports.
+- **Cache files are private.** Indexes, codemaps, and run logs are readable only by you (0700 folders, 0600 files).
+
+Known limits:
+
+- Redaction goes by shape. A password with no known prefix or key name gets through, and `bag scrub` is a safety net, not proof.
+- `bag log`, `bag json`, and `bag run` do not check file names. `bag log .env` or `bag run -- cat .env` prints any value that has no known shape.
+- A `bag run` log over 8 MB is kept as the command wrote it, not redacted (mode 0600). The header line says so.
+- `bag run --timeout` kills the process group. A child that moved to its own session with `setsid` keeps running.
+- Git filters in your own `~/.gitconfig` still run, because git-lfs needs that. A filter set in the repo's config is off, so files under `git lfs install --local` can show as changed.
+- Uncommitted edits inside a submodule are not reported. The comment above `GIT_SAFE_OPTS` lists the rest.
 
 ## Pairing `bag` with 9 optional open-source CLIs
 
@@ -131,6 +175,10 @@ Copy [AGENTS_SNIPPET.md](AGENTS_SNIPPET.md) into your `AGENTS.md` or `CLAUDE.md`
 ```bash
 python3 -m pytest -q
 ```
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

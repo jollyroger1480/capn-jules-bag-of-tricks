@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from .config import load_config
+from .safety import SECRET_GLOBS, python_cmd, safe_ssh_target
 
 SYNC_EXCLUDES = [
     ".git/", "__pycache__/", ".pytest_cache/", ".venv/", "venv/", "node_modules/",
-    ".env", ".env.*", "*.key", "*.pem", "*.p12", "*.bak", "*.swp", ".DS_Store",
+    "*.bak", "*.swp", ".DS_Store", *SECRET_GLOBS,
 ]
 
 PROBE_PY = r"""
@@ -81,7 +82,7 @@ print(json.dumps({
 
 def _probe_local(host_name: str) -> dict[str, Any]:
     try:
-        r = subprocess.run(["python3", "-"], input=PROBE_PY, capture_output=True, text=True, timeout=5)
+        r = subprocess.run([*python_cmd(), "-"], input=PROBE_PY, capture_output=True, text=True, timeout=5)
         if r.returncode == 0 and r.stdout.strip():
             data = json.loads(r.stdout)
             data["host"] = host_name
@@ -93,12 +94,15 @@ def _probe_local(host_name: str) -> dict[str, Any]:
 
 
 def _probe_ssh(host_name: str, ssh_target: str, timeout_sec: int) -> dict[str, Any]:
+    if not safe_ssh_target(ssh_target):
+        return {"host": host_name, "ssh_target": ssh_target, "local": False, "online": False,
+                "error": "bad ssh_target in config"}
     try:
         r = subprocess.run(
             [
                 "ssh", "-o", f"ConnectTimeout={int(timeout_sec)}",
-                "-o", "BatchMode=yes", ssh_target,
-                "nice", "-n", "19", "python3", "-",
+                "-o", "BatchMode=yes", "--", ssh_target,
+                "nice", "-n", "19", "python3", "-I", "-",
             ],
             input=PROBE_PY, capture_output=True, text=True, timeout=max(5, timeout_sec + 4),
         )
@@ -133,24 +137,38 @@ def probe_fleet(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     return results
 
 
+def _num(value: Any, default: float) -> float:
+    """A reading of 0 is a real reading (an idle box); only a missing one gets the default."""
+    try:
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
 def pick_best_host(rows: list[dict[str, Any]], *, min_free_mb: int = 1024) -> dict[str, Any] | None:
-    """Pick the least-loaded awake host with enough free RAM and headroom on /."""
+    """Pick the least-loaded awake host with enough free RAM and headroom on /.
+
+    When no awake host meets the limits, the best of the rest is returned with
+    `"meets_min": False` so the caller can say so instead of presenting it as a fit.
+    """
+    meets = True
     candidates = [
         r for r in rows
         if r.get("online")
-        and int(r.get("mem_avail_mb") or 0) >= min_free_mb
-        and float(r.get("root_disk_pct") or 100.0) < 95.0
+        and _num(r.get("mem_avail_mb"), 0) >= min_free_mb
+        and _num(r.get("root_disk_pct"), 100.0) < 95.0
     ]
     if not candidates:
+        meets = False
         candidates = [r for r in rows if r.get("online")]
     if not candidates:
         return None
     # Lower score = better (load per core minus bonus for ample free RAM)
     candidates.sort(key=lambda r: (
-        float(r.get("load_ratio") or 99.0) - min(0.25, (int(r.get("mem_avail_mb") or 0) / 32768.0) * 0.25),
-        -int(r.get("cpus") or 1),
+        _num(r.get("load_ratio"), 99.0) - min(0.25, (_num(r.get("mem_avail_mb"), 0) / 32768.0) * 0.25),
+        -int(_num(r.get("cpus"), 1)),
     ))
-    return candidates[0]
+    return {**candidates[0], "meets_min": meets}
 
 
 def sync_to_fleet(
@@ -176,6 +194,10 @@ def sync_to_fleet(
         target = str(h.get("ssh_target") or hname)
         if wanted and hname not in wanted and target not in wanted:
             continue
+        if not safe_ssh_target(target):
+            out.append({"host": hname, "target": target, "applied": apply, "ok": False,
+                        "returncode": 2, "stderr": "bad ssh_target in config"})
+            continue
         cmd = [
             "rsync", "-az", "--stats",
             "-e", f"ssh -o ConnectTimeout={timeout_sec} -o BatchMode=yes",
@@ -185,8 +207,13 @@ def sync_to_fleet(
         for ex in SYNC_EXCLUDES:
             cmd.extend(["--exclude", ex])
         src_arg = str(src) + ("/" if src.is_dir() else "")
-        cmd.extend([src_arg, f"{target}:{remote_dest}"])
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        cmd.extend(["--", src_arg, f"{target}:{remote_dest}"])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
+        except subprocess.TimeoutExpired:
+            out.append({"host": hname, "target": target, "applied": apply, "ok": False,
+                        "returncode": 124, "stderr": "rsync timed out after 120s"})
+            continue
         out.append({
             "host": hname,
             "target": target,

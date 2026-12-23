@@ -7,12 +7,14 @@ Falls back seamlessly to pure-Python JSON search if SQLite was built without FTS
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 from .config import get_cache_dir
+from .safety import private_dir
 
 
 def db_path(cache_dir: Path | None = None) -> Path:
@@ -94,10 +96,14 @@ def rebuild_fts(
     if not fts5_available():
         return False
     p = db_path(cache_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(p.parent)
     con: sqlite3.Connection | None = None
     try:
         con = sqlite3.connect(str(p))
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
         con.execute("PRAGMA journal_mode=WAL")
         if locations is not None:
             con.execute("DROP TABLE IF EXISTS loc_fts")

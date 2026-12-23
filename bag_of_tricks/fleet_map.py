@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .config import expand_path, get_cache_dir, load_config
+from .config import config_sig, expand_path, get_cache_dir, load_config
+from .safety import inside, safe_ssh_target, write_private
 from .fts_store import fts_is_fresh, query_locations_fts, rebuild_fts
 
 MANIFEST_NAMES = ("project.yaml", "pyproject.toml", "package.json", "Cargo.toml", "README.md")
@@ -33,7 +34,8 @@ def index_path(cache_dir: Path | None = None) -> Path:
 def _find_manifest(d: Path) -> Path | None:
     for name in MANIFEST_NAMES:
         cand = d / name
-        if cand.is_file():
+        # A manifest that is a symlink out of the project would index someone else's file.
+        if cand.is_file() and (not cand.is_symlink() or inside(cand, d)):
             return cand
     return None
 
@@ -194,7 +196,7 @@ def scan_ssh_host(
     host_name = str(host_cfg.get("name") or host_cfg.get("ssh_target") or "")
     ssh_target = str(host_cfg.get("ssh_target") or host_name)
     roots = [str(r) for r in (host_cfg.get("project_roots") or [])]
-    if not ssh_target or not roots:
+    if not safe_ssh_target(ssh_target) or not roots:
         return [], False
 
     prev_mtimes = {
@@ -227,7 +229,7 @@ for r in roots:
         man = None
         for mn in manifests:
             c = d / mn
-            if c.is_file():
+            if c.is_file() and not c.is_symlink():
                 man = c
                 break
         y_mtime = int(man.stat().st_mtime) if man else 0
@@ -261,7 +263,7 @@ for r in roots:
             "d_mtime": d_mtime,
             "y_mtime": y_mtime,
             "tags": sorted(set(t for t in tags if t))[:40],
-            "desc": " | ".join(desc_parts) or "Project on {host_name}",
+            "desc": " | ".join(desc_parts) or {json.dumps("Project on " + host_name)},
         }})
         if sleep_s > 0:
             time.sleep(sleep_s)
@@ -271,8 +273,8 @@ print(json.dumps(out))
         proc = subprocess.run(
             [
                 "ssh", "-o", f"ConnectTimeout={int(timeout_sec)}",
-                "-o", "BatchMode=yes", ssh_target,
-                "ionice", "-c", "3", "nice", "-n", "19", "python3", "-",
+                "-o", "BatchMode=yes", "--", ssh_target,
+                "ionice", "-c", "3", "nice", "-n", "19", "python3", "-I", "-",
             ],
             input=remote_py, capture_output=True, text=True, timeout=max(10, timeout_sec + 15),
         )
@@ -364,6 +366,7 @@ def build_location_index(
 
     doc = {
         "updated_at": int(time.time()),
+        "config_sig": config_sig(lcfg),
         "local_host": local_host,
         "ssh_hosts_scanned": scanned_hosts,
         "scanned": total_scanned,
@@ -372,10 +375,7 @@ def build_location_index(
         "count": len(entries),
         "entries": entries,
     }
-    idx_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = idx_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(idx_file)
+    write_private(idx_file, json.dumps(doc, separators=(",", ":")) + "\n")
     return doc
 
 
@@ -391,9 +391,11 @@ def load_location_index(
     if not rebuild and idx_file.is_file():
         try:
             doc = json.loads(idx_file.read_text(encoding="utf-8"))
-            if (time.time() - float(doc.get("updated_at", 0))) < max_age:
+            fresh = (time.time() - float(doc.get("updated_at", 0))) < max_age
+            # An index built from another --config must not answer for this one.
+            if fresh and doc.get("config_sig") == config_sig(cfg["locations"]):
                 return doc
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
     return build_location_index(cfg, cache_dir=cache_dir)
 

@@ -97,7 +97,7 @@ def run_guarded(
     safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in lock_name)
     lock_path = base / f"{safe_name}.lock"
 
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     deadline = (time.monotonic() + timeout_sec) if timeout_sec is not None else None
     acquired = False
     try:
@@ -146,10 +146,12 @@ def run_guarded(
 
         try:
             if is_main:
-                for sig in (signal.SIGTERM, signal.SIGINT):
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                     old_handlers[sig] = signal.getsignal(sig)
                     signal.signal(sig, _forward)
-            proc = subprocess.Popen(exec_cmd, start_new_session=True)
+            # The child inherits the lock fd: if this wrapper is killed outright, the job
+            # still holds the lock until it ends, so a second heavy job cannot start beside it.
+            proc = subprocess.Popen(exec_cmd, start_new_session=True, pass_fds=(fd,))
             proc_ref[0] = proc
             for sig in pending_sigs:
                 try:

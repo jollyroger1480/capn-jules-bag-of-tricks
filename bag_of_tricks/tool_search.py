@@ -33,8 +33,18 @@ def search_tools(
 ) -> list[dict[str, Any]]:
     q_tokens = [stem(t) for t in terms if t.strip()]
     if use_fts and q_tokens and fts_is_fresh(doc, cache_dir):
+        # The FTS index holds unstemmed words and matches by prefix, so "movies" must be
+        # asked as "movies" or "movie", never as the stem "movy".
+        fts_terms: list[str] = []
+        for t in terms:
+            w = t.strip().lower()
+            if not w:
+                continue
+            fts_terms.append(w)
+            if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+                fts_terms.append(w[:-1])
         fts_hits = query_tools_fts(
-            q_tokens, server=server, danger_only=danger_only, limit=limit, cache_dir=cache_dir
+            fts_terms, server=server, danger_only=danger_only, limit=limit, cache_dir=cache_dir
         )
         if fts_hits:
             return fts_hits

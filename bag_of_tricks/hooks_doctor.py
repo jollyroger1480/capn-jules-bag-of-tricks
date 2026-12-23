@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
-import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -24,68 +24,42 @@ from .config import expand_path, get_cache_dir, load_config
 from .fleet_map import index_path as locations_index_path
 from .fleet_ops import probe_fleet
 from .fts_store import fts5_available, inspect_fts_db
-from .repo_map import install_git_hooks, resolve_git_hooks_dir
+from .repo_map import add_hook_snippet, install_git_hooks, resolve_git_hooks_dir
 from .tool_index import tools_index_path
 
 PRECOMMIT_MARKER = "# bag-of-tricks pre-commit scrub"
 
 
-def _ensure_executable(path: Path) -> None:
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+def install_all_hooks(repo_dir: Path, *, bag_cmd: str = "bag", problems: list[str] | None = None) -> list[str]:
+    """Install idempotent pre-commit secret scrub + post-commit/post-merge map hooks.
 
-
-def _insert_precommit_snippet(existing: str, snippet: str) -> str:
-    """Insert pre-commit check after shebang / leading `set -...` lines (before any exit/exec)."""
-    if not existing.strip():
-        return "#!/usr/bin/env bash\n" + snippet.lstrip("\n")
-    lines = existing.splitlines(keepends=True)
-    insert_at = 0
-    shebang = ""
-    if lines[0].startswith("#!"):
-        insert_at = 1
-    else:
-        shebang = "#!/usr/bin/env bash\n"
-    while insert_at < len(lines) and (
-        lines[insert_at].lstrip().startswith("set -") or not lines[insert_at].strip()
-    ):
-        insert_at += 1
-    prefix = shebang + "".join(lines[:insert_at])
-    if prefix and not prefix.endswith("\n"):
-        prefix += "\n"
-    suffix = "".join(lines[insert_at:])
-    return prefix + snippet + ("\n" + suffix if suffix else "")
-
-
-def install_all_hooks(repo_dir: Path, *, bag_cmd: str = "bag") -> list[str]:
-    """Install idempotent pre-commit secret scrub + post-commit/post-merge map hooks."""
+    Hooks that could not be edited safely are described in `problems` (when given).
+    """
     repo = repo_dir.resolve()
     git_dir = resolve_git_hooks_dir(repo)
     if git_dir is None:
         return []
 
     installed: list[str] = []
-
-    # 1. pre-commit secret gate (scans staged files only so gitignored .env never blocks commits)
-    pre = git_dir / "pre-commit"
+    cmd = shlex.quote(bag_cmd)
+    # 1. pre-commit secret gate (scans staged files only so gitignored .env never blocks commits).
+    #    If bag is not on PATH the commit goes through, but says the check did not run.
     snippet = (
-        f"\n{PRECOMMIT_MARKER}\n"
-        f"if command -v {bag_cmd} >/dev/null 2>&1; then\n"
-        f"  {bag_cmd} scrub --staged . || {{ echo 'Blocked commit: bag scrub detected secrets/blocklist hits.'; exit 1; }}\n"
+        f"{PRECOMMIT_MARKER}\n"
+        f"if command -v {cmd} >/dev/null 2>&1; then\n"
+        f"  {cmd} scrub --staged . || {{ echo 'Blocked commit: bag scrub found secrets, blocklist hits or unreadable files.' >&2; exit 1; }}\n"
+        f"else\n"
+        f"  echo 'warning: {cmd} not on PATH - secret scrub did NOT run for this commit' >&2\n"
         f"fi\n"
     )
-    if pre.exists():
-        txt = pre.read_text(encoding="utf-8", errors="ignore")
-        if PRECOMMIT_MARKER not in txt:
-            pre.write_text(_insert_precommit_snippet(txt, snippet), encoding="utf-8")
-            installed.append("pre-commit")
-        _ensure_executable(pre)
-    else:
-        pre.write_text("#!/usr/bin/env bash\nset -e\n" + snippet, encoding="utf-8")
-        _ensure_executable(pre)
+    changed, problem = add_hook_snippet(git_dir / "pre-commit", PRECOMMIT_MARKER, snippet)
+    if changed:
         installed.append("pre-commit")
+    if problem and problems is not None:
+        problems.append(problem)
 
     # 2. post-commit & post-merge codemap auto-refresh
-    installed.extend(Path(h).name for h in install_git_hooks(repo, bag_cmd=bag_cmd))
+    installed.extend(Path(h).name for h in install_git_hooks(repo, bag_cmd=bag_cmd, problems=problems))
     return installed
 
 
@@ -143,7 +117,7 @@ def _find_broken_symlinks(cfg: dict[str, Any]) -> list[str]:
                     broken.append(entry.path)
         except OSError:
             pass
-    return sorted(broken)[:30]
+    return sorted(broken)
 
 
 def _check_disks(warn_pct: float = 85.0) -> list[dict[str, Any]]:
@@ -233,6 +207,8 @@ def run_doctor(
                 warnings.append("SQLite FTS5 search.db is older than JSON index(es) — run: bag refresh")
     if broken_links:
         warnings.append(f"{len(broken_links)} broken symlink(s) in tool directories")
+        if len(broken_links) > 30:
+            broken_links = broken_links[:30] + [f"+{len(broken_links) - 30} more"]
     for d in disks:
         if d["warn"]:
             warnings.append(f"Disk {d['mount']} is {d['used_pct']}% full ({d['free_gb']} GB free)")

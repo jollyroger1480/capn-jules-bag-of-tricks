@@ -1126,7 +1126,8 @@ def test_diff_smart_ocr_regressions(tmp_path: Path) -> None:
     assert _enclosing_symbol(syms, 10, index=idx) == "Box.second"
     assert _enclosing_symbol(syms, 25, index=idx) is None
 
-    # Hunk lines starting with --- / +++ are counted, and deletions map via old_ln
+    # Hunk lines starting with --- / +++ are counted, and a deletion belongs to the
+    # symbol at its place in the new file: new line 6 is inside beta
     (tmp_path / "sample.py").write_text(
         "def alpha():\n"
         "    a = 1\n"
@@ -1149,8 +1150,7 @@ def test_diff_smart_ocr_regressions(tmp_path: Path) -> None:
     )
     res = summarize_raw_diff(raw, tmp_path, max_tokens=500)
     by_sym = {s["symbol"]: (s["added"], s["removed"]) for s in res["symbols"]}
-    assert by_sym["alpha"] == (0, 1)
-    assert by_sym["beta"] == (2, 0)
+    assert by_sym == {"beta": (2, 1)}
 
     # Header-aware truncation keeps `#` summary header lines intact
     long_diff = (
@@ -1163,8 +1163,8 @@ def test_diff_smart_ocr_regressions(tmp_path: Path) -> None:
     )
     capped = summarize_raw_diff(long_diff, tmp_path, max_tokens=60)
     assert capped["truncated"] is True
-    assert "#   sample.py: alpha (+0/-1)" in capped["text"]
-    assert "#   sample.py: beta (+2/-0)" in capped["text"]
+    assert "#   sample.py: beta (+2/-1)" in capped["text"]
+    assert "sample.py: alpha" not in capped["text"]
 
 
 def test_json_peek_ocr_regressions() -> None:
@@ -1266,12 +1266,23 @@ def test_media_card_ocr_regressions(tmp_path: Path, monkeypatch) -> None:
 
     def _fake_run(cmd, **kwargs):
         seen_cmds.append(cmd)
+        if write_output:
+            Path(cmd[-1]).write_bytes(b"img")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    write_output = True
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(subprocess, "run", _fake_run)
     ok, _ = media_card.generate_contact_sheet(dummy, tmp_path / "sheet.jpg", 0.1)
     assert ok is True
+
+    # exit 0 with no image written is a failure, and a stale image is removed first
+    write_output = False
+    stale = tmp_path / "crop.jpg"
+    stale.write_bytes(b"old")
+    ok, why = media_card.generate_center_crop(dummy, stale, 5.0, at_sec=99.0)
+    assert ok is False and "no image" in why
+    assert not stale.exists()
     assert "fps=30.000000," in seen_cmds[0][seen_cmds[0].index("-vf") + 1]
 
     # inspect_media preserves BOTH sheet and crop errors
@@ -1301,13 +1312,21 @@ def test_ocr_checked_batch2_regressions(tmp_path: Path, monkeypatch, capsys) -> 
     from bag_of_tricks.secret_scrub import scrub_directory
 
     # 1. Empty / non-shebang pre-commit & post-commit hook shebang insertion
-    pre_empty = hooks_doctor._insert_precommit_snippet("", "\necho check\n")
+    from bag_of_tricks.repo_map import add_hook_snippet
+
+    hk = tmp_path / "hk"
+    hk.write_text("", encoding="utf-8")
+    assert add_hook_snippet(hk, "# mark", "# mark\necho check\n") == (True, None)
+    pre_empty = hk.read_text(encoding="utf-8")
     assert pre_empty.startswith("#!/usr/bin/env bash\n")
     assert "echo check" in pre_empty
 
-    pre_noshebang = hooks_doctor._insert_precommit_snippet("echo existing\n", "\necho check\n")
+    hk.write_text("echo existing\n", encoding="utf-8")
+    assert add_hook_snippet(hk, "# mark", "# mark\necho check\n") == (True, None)
+    pre_noshebang = hk.read_text(encoding="utf-8")
     assert pre_noshebang.startswith("#!/usr/bin/env bash\n")
     assert pre_noshebang.index("echo check") < pre_noshebang.index("echo existing")
+    assert add_hook_snippet(hk, "# mark", "# mark\necho check\n") == (False, None)  # idempotent
 
     hook_repo = tmp_path / "empty-hooks-repo"
     (hook_repo / ".git" / "hooks").mkdir(parents=True)
@@ -1453,3 +1472,67 @@ def test_slicer_handles_function_expressions_template_literals_and_block_comment
     assert "yield item;" in sl_stream["text"]
     assert "legacyHelper" not in sl_stream["text"]
 
+
+
+def test_map_single_file_lists_every_public_def(tmp_path, capsys):
+    script = tmp_path / "tool.py"
+    script.write_text('"""One-line doc."""\n' + "".join(f"def fn{i}(a):\n    return a\n" for i in range(20)), encoding="utf-8")
+    assert cli_main(["map", str(script)]) == 0
+    out = capsys.readouterr().out
+    assert "tool.py" in out and "doc: One-line doc." in out
+    assert "fn0(a)" in out and "fn19(a)" in out  # no 12-def cap on a single file
+    assert not list(tmp_path.glob("*.map"))
+
+    assert cli_main(["map", str(tmp_path / "missing")]) == 2
+    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
+    assert cli_main(["map", str(tmp_path / "notes.txt")]) == 2
+
+
+def _grep_tree(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "mod.py").write_text(
+        "import os\n\n\nclass Box:\n    def open_lid(self):\n        return 'needle here'\n\n\ndef other():\n    return 'needle again'\n",
+        encoding="utf-8",
+    )
+    (root / "data.txt").write_text("needle in data\n" * 9, encoding="utf-8")
+    for i in range(3):
+        (root / f"copy{i}.html").write_text("<p>" + "x" * 300 + " needle dup " + "y" * 300 + "</p>\n", encoding="utf-8")
+    (root / ".env").write_text("TOKEN=needle-secret\n", encoding="utf-8")
+    (root / "id_rsa.key").write_text("needle private\n", encoding="utf-8")
+    return root
+
+
+def test_grep_groups_caps_tags_symbols_and_skips_secrets(tmp_path):
+    import pytest
+
+    from bag_of_tricks.grep_compact import MAX_LINE, compact_grep
+
+    root = _grep_tree(tmp_path)
+    for engine in ("auto", "python"):
+        res = compact_grep("needle", root, per_file=4, engine=engine)
+        text = res["text"]
+        assert "needle-secret" not in text and "needle private" not in text
+        assert res["files"][0]["file"] == str(Path("pkg") / "mod.py")  # source before data
+        assert [ln.get("in") for ln in res["files"][0]["lines"]] == ["Box.open_lid", "other"]
+        assert "+5 more" in text  # data.txt: 9 hits, 4 shown
+        assert "+2 files repeating lines shown above" in text
+        assert all(len(ln["text"]) <= MAX_LINE and "needle" in ln["text"] for f in res["files"] for ln in f["lines"])
+        assert res["total_hits"] == 14 and res["total_files"] == 5
+
+    assert compact_grep("a.b", root, fixed=True)["total_hits"] == 0
+    assert compact_grep("NEEDLE", root, ignore_case=True, globs=["*.py"])["total_files"] == 1
+    assert compact_grep("needle", root / "pkg" / "mod.py")["total_hits"] == 2
+    with pytest.raises(ValueError):
+        compact_grep("(", root)
+    with pytest.raises(FileNotFoundError):
+        compact_grep("x", root / "nope")
+
+
+def test_grep_cli_exit_codes(tmp_path, capsys):
+    root = _grep_tree(tmp_path)
+    assert cli_main(["grep", "needle", str(root), "-n", "3"]) == 0
+    assert "(showing 3)" in capsys.readouterr().out
+    assert cli_main(["grep", "absent-text", str(root)]) == 1
+    assert cli_main(["grep", "(", str(root)]) == 2
+    assert cli_main(["grep", "x", str(root / "nope")]) == 2

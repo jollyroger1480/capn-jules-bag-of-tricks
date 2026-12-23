@@ -330,6 +330,8 @@ def generate_contact_sheet(media_path: Path, out_path: Path, duration_sec: float
     if not shutil.which("ffmpeg"):
         return False, "ffmpeg not found on PATH"
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and dst != src:
+        dst.unlink()  # an old image must not pass for this run's result
     dur = max(float(duration_sec or 1.0), 0.5)
     fps_val = min(16.0 / dur, 30.0)
     cmd = [
@@ -345,6 +347,9 @@ def generate_contact_sheet(media_path: Path, out_path: Path, duration_sec: float
         return False, str(exc)
     if proc.returncode != 0:
         return False, proc.stderr.strip() or f"ffmpeg exited {proc.returncode}"
+    if not dst.is_file() or dst.stat().st_size == 0:
+        # ffmpeg exits 0 when the seek point is past the end and no frame was written.
+        return False, "ffmpeg wrote no image (is the time past the end of the file?)"
     return True, str(dst)
 
 
@@ -365,6 +370,8 @@ def generate_center_crop(
     if not shutil.which("ffmpeg"):
         return False, "ffmpeg not found on PATH"
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and dst != src:
+        dst.unlink()  # an old image must not pass for this run's result
     if at_sec is None:
         ts = max(0.0, float(duration_sec or 0.0) * 0.35)
     else:
@@ -384,6 +391,9 @@ def generate_center_crop(
         return False, str(exc)
     if proc.returncode != 0:
         return False, proc.stderr.strip() or f"ffmpeg exited {proc.returncode}"
+    if not dst.is_file() or dst.stat().st_size == 0:
+        # ffmpeg exits 0 when the seek point is past the end and no frame was written.
+        return False, "ffmpeg wrote no image (is the time past the end of the file?)"
     return True, str(dst)
 
 

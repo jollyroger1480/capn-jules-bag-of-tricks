@@ -4,7 +4,7 @@ If you run more than one Linux box, a pile of homemade scripts, and a few MCP se
 
 Worse, plenty of quick ops scripts sitting in `~/scripts` never bothered with `argparse`. An agent tries `script.py -h` just to read the flags, and the script runs live.
 
-I bundled the fixes into one zero-dependency Python 3.9+ CLI called `bag` (Cap'n Jules' Bag of Tricks v2.1, MIT licensed). No pip installs, no background daemon grinding your drives. Just Python stdlib, SQLite FTS5, and two small JSON caches in `~/.cache/bag-of-tricks/`.
+I bundled the fixes into one zero-dependency Python 3.9+ CLI called `bag` (Cap'n Jules' Bag of Tricks v2.2, MIT licensed). No pip installs, no background daemon grinding your drives. Just Python stdlib, SQLite FTS5, and two small JSON caches in `~/.cache/bag-of-tricks/`.
 
 ## Real numbers on local hardware
 
@@ -53,7 +53,7 @@ Installing a CLI does nothing if your agent keeps reaching for `find` and `cat`.
 4. Trim noise with `bag diff`, `bag json -`, and `bag log`.
 5. Check load with `bag ports` or `bag fleet pick`, lock heavy GPU runs with `bag guard`, and catch leaks before commit with `bag scrub` and `bag hooks install .`.
 
-## How the 17 commands work in practice
+## How the 24 commands work in practice
 
 ### `bag find` and `bag refresh`
 
@@ -96,6 +96,24 @@ bag ctx . --max-chars 2400
 bag map . --print --max-chars 4000
 bag slice bag_of_tricks/slicer.py --list
 bag slice bag_of_tricks/slicer.py slice_symbol
+```
+
+### `bag grep`, `bag refs`, `bag tree`, `bag outline`, `bag csv`, `bag recent`, and `bag run`
+
+New in v2.2, for the lookups an agent makes all day:
+
+- `bag grep <pattern>` searches file contents, groups the hits per file, and names the function each hit sits in.
+- `bag refs <symbol>` shows where a symbol is defined and who uses it.
+- `bag tree` prints a folder's layout with file counts and sizes.
+- `bag outline <file>` lists the headings, keys, or symbols of one file.
+- `bag csv <file>` profiles the columns of a CSV or TSV and prints a few rows.
+- `bag recent` shows uncommitted paths and the last commits.
+- `bag run -- <cmd>` runs a command, prints the exit code, errors, and last lines, and keeps the full output in a log.
+
+```bash
+bag grep "def main" -g '*.py'
+bag refs slice_symbol
+bag run -- python3 -m pytest -q
 ```
 
 ### `bag diff`, `bag json`, and `bag log`

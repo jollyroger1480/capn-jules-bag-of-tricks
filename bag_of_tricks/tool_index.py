@@ -15,10 +15,12 @@ import json
 import os
 import re
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
-from .config import expand_path, get_cache_dir, load_config
+from .config import config_sig, expand_path, get_cache_dir, load_config
+from .safety import write_private
 from .fts_store import rebuild_fts
 
 SCRIPT_EXT = {".py", ".sh", ".bash", ".js", ".mjs"}
@@ -66,33 +68,93 @@ def _code_lines(src: str) -> str:
     return "\n".join(keep)
 
 
+CLI_LIBS = {"argparse", "optparse", "click", "typer", "docopt", "fire", "getopt", "cyclopts", "plac"}
+# Top-level `NAME = call(...)` that only builds a value; anything else at top level counts as running.
+BENIGN_CALLS = {
+    "compile", "Path", "getLogger", "get", "getenv", "namedtuple", "TypeVar", "field", "set", "dict",
+    "list", "tuple", "frozenset", "int", "str", "float", "bool", "bytes", "join", "dirname", "abspath",
+    "expanduser", "resolve", "home", "cwd", "Lock", "RLock", "Event", "defaultdict", "OrderedDict",
+    "Counter", "deque", "object", "sorted", "len", "range", "enumerate", "NewType", "partial",
+}
+
+
+def python_handles_help(src: str, tree: ast.AST | None = None) -> bool:
+    """True when a Python script really answers -h/--help.
+
+    Decided from the syntax tree: it imports a command-line library, or it reads
+    sys.argv and mentions "-h"/"--help". A `df -h` argument or a `.click()` method
+    call does not count. Source that does not parse falls back to the text pattern.
+    """
+    if tree is None:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return bool(HELP_PY_RE.search(src))
+    reads_argv = False
+    help_literal = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name.split(".")[0] in CLI_LIBS for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in CLI_LIBS:
+                return True
+            if node.module == "sys" and any(a.name == "argv" for a in node.names):
+                reads_argv = True
+        elif isinstance(node, ast.Attribute) and node.attr == "argv":
+            reads_argv = True
+        elif isinstance(node, ast.Constant) and node.value in ("-h", "--help"):
+            help_literal = True
+    return reads_argv and help_literal
+
+
+def _call_name(call: ast.Call) -> str:
+    fn = call.func
+    return fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+
+
+def _runs_at_top_level(src: str, tree: ast.Module) -> bool:
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.If) and "__name__" in (ast.get_source_segment(src, node.test) or ""):
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            value = node.value
+            if value is None:
+                continue
+            if any(isinstance(n, ast.Call) and _call_name(n) not in BENIGN_CALLS for n in ast.walk(value)):
+                return True
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if any(isinstance(n, ast.Call) for n in ast.walk(node)):
+            return True
+    return False
+
+
 def _extract_python_doc_and_flags(src: str) -> tuple[str, list[str], bool]:
     desc = ""
     flags: list[str] = []
     has_main = bool(MAIN_RE.search(src))
     runs_top = False
+    tree: ast.Module | None = None
     try:
-        tree = ast.parse(src)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(src)
         doc = ast.get_docstring(tree) or ""
         if doc:
             desc = doc.strip().splitlines()[0].strip()[:140]
-        for node in tree.body:
-            if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                continue
-            if isinstance(node, ast.If):
-                # Skip if __name__ == "__main__":
-                test_src = ast.get_source_segment(src, node.test) or ""
-                if "__name__" in test_src:
-                    continue
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                runs_top = True
-    except SyntaxError:
-        pass
+        runs_top = _runs_at_top_level(src, tree)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        tree = None
 
     code = _code_lines(src)
-    if (has_main or runs_top) and not HELP_PY_RE.search(src):
+    handles_help = python_handles_help(src, tree) if tree is not None else bool(HELP_PY_RE.search(src))
+    if (has_main or runs_top) and not handles_help:
         flags.append("runs-on-h")
     if PAID_API_RE.search(code):
         flags.append("paid-api")
@@ -119,8 +181,29 @@ def _extract_shell_doc_and_flags(src: str) -> tuple[str, list[str]]:
     return desc, sorted(set(flags))
 
 
-def _scan_source_dir(root: Path, mode: str) -> list[dict[str, Any]]:
+SNIFF_BYTES = 32768
+SCAN_VERSION = 2  # bump when flag detection changes, so cached rows are re-read
+MAX_SCRIPT_BYTES = 2_000_000
+
+
+def _read_script(p: Path, size: int) -> str | None:
+    """Text of a script, or None for a binary. Only the first 32 KB of a binary is ever read;
+    a script is read whole (up to 2 MB) so flags near the end of a long file are not lost."""
+    with p.open("rb") as fh:
+        raw = fh.read(SNIFF_BYTES)
+        if b"\x00" in raw:
+            return None
+        if size > len(raw):
+            raw += fh.read(MAX_SCRIPT_BYTES - len(raw))
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _scan_source_dir(root: Path, mode: str, prev: dict[str, dict[str, Any]] | None = None,
+                     stats: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    """Index one tool directory. `prev` maps path -> earlier row; a row whose file has the
+    same (mtime_ns, size) is reused without opening the file."""
     out: list[dict[str, Any]] = []
+    prev = prev or {}
     if not root.is_dir():
         return out
     try:
@@ -151,13 +234,22 @@ def _scan_source_dir(root: Path, mode: str) -> list[dict[str, Any]]:
         if mode == "scripts" and ext not in SCRIPT_EXT and not is_exec:
             continue
 
+        sig = [st.st_mtime_ns, st.st_size]
+        old = prev.get(str(p))
+        if old and old.get("sig") == sig and old.get("root") == root.name:
+            out.append(old)
+            if stats is not None:
+                stats["cached"] = stats.get("cached", 0) + 1
+            continue
+        if stats is not None:
+            stats["scanned"] = stats.get("scanned", 0) + 1
+
         desc = ""
         danger: list[str] = []
         kind = "binary"
         try:
-            raw = p.read_bytes()[:32768]
-            if b"\x00" not in raw:
-                txt = raw.decode("utf-8", errors="ignore")
+            txt = _read_script(p, st.st_size)
+            if txt is not None:
                 first = txt.splitlines()[0] if txt else ""
                 if ext == ".py" or "python" in first:
                     kind = "python"
@@ -183,6 +275,8 @@ def _scan_source_dir(root: Path, mode: str) -> list[dict[str, Any]]:
             "description": desc or f"Local {kind} tool in {root.name}",
             "danger": sorted(set(danger)),
             "keywords": " ".join(re.split(r"[-_.\s]+", name.lower())),
+            "sig": sig,
+            "root": root.name,
         })
     return out
 
@@ -252,6 +346,15 @@ def _apply_overrides(tools: list[dict[str, Any]], overrides_path: Path) -> list[
     return out
 
 
+def scan_cache_path(cache_dir: Path | None = None) -> Path:
+    return (cache_dir or get_cache_dir()) / "tools.scan.json"
+
+
+def _apply_overrides_copy(tools: list[dict[str, Any]], overrides_path: Path) -> list[dict[str, Any]]:
+    # Overrides edit rows in place; the scan cache must keep the rows as scanned.
+    return _apply_overrides([dict(t) for t in tools], overrides_path)
+
+
 def build_tools_index(
     cfg: dict[str, Any] | None = None,
     *,
@@ -261,14 +364,25 @@ def build_tools_index(
     tcfg = cfg["tools"]
     tools: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    stats = {"scanned": 0, "cached": 0}
+
+    scan_file = scan_cache_path(cache_dir)
+    prev: dict[str, dict[str, Any]] = {}
+    try:
+        old_scan = json.loads(scan_file.read_text(encoding="utf-8"))
+        if isinstance(old_scan, dict) and old_scan.get("version") == SCAN_VERSION:
+            prev = {str(r.get("path")): r for r in old_scan.get("rows") or [] if isinstance(r, dict)}
+    except (OSError, ValueError):
+        prev = {}
 
     for src_item in tcfg.get("sources") or []:
         p = expand_path(str(src_item.get("path", "")))
         mode = str(src_item.get("mode", "scripts"))
-        for row in _scan_source_dir(p, mode):
+        for row in _scan_source_dir(p, mode, prev, stats):
             if row["path"] not in seen_paths:
                 seen_paths.add(row["path"])
                 tools.append(row)
+    cli_rows = list(tools)
 
     mcp_raw = str(tcfg.get("mcp_servers_dir") or "").strip()
     if mcp_raw:
@@ -278,22 +392,24 @@ def build_tools_index(
                 tools.append(row)
 
     ov_raw = str(tcfg.get("overrides_file") or "").strip()
-    if ov_raw:
-        tools = _apply_overrides(tools, expand_path(ov_raw))
+    tools = _apply_overrides_copy(tools, expand_path(ov_raw)) if ov_raw else [dict(t) for t in tools]
+    for t in tools:
+        t.pop("sig", None)
+        t.pop("root", None)
 
     fts_indexed = rebuild_fts(tools=tools, cache_dir=cache_dir)
 
     doc = {
         "updated_at": int(time.time()),
+        "config_sig": config_sig(tcfg),
         "fts5": fts_indexed,
+        "scanned": stats["scanned"],
+        "cached": stats["cached"],
         "count": len(tools),
         "tools": tools,
     }
-    out_file = tools_index_path(cache_dir)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(out_file)
+    write_private(scan_file, json.dumps({"version": SCAN_VERSION, "rows": cli_rows}, separators=(",", ":")) + "\n")
+    write_private(tools_index_path(cache_dir), json.dumps(doc, separators=(",", ":")) + "\n")
     return doc
 
 
@@ -305,9 +421,14 @@ def load_tools_index(
 ) -> dict[str, Any]:
     cfg = cfg or load_config()
     out_file = tools_index_path(cache_dir)
+    max_age = int(cfg["tools"].get("max_age_sec") or 86400)
     if not rebuild and out_file.is_file():
         try:
-            return json.loads(out_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            doc = json.loads(out_file.read_text(encoding="utf-8"))
+            fresh = (time.time() - float(doc.get("updated_at", 0))) < max_age
+            # Stale, or built from another --config: rescan (cheap, unchanged files are reused).
+            if fresh and doc.get("config_sig") == config_sig(cfg["tools"]):
+                return doc
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
     return build_tools_index(cfg, cache_dir=cache_dir)

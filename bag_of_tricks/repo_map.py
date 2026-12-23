@@ -13,17 +13,21 @@ Supports optional git post-commit / post-merge hook installation (`bag map --ins
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
-from .config import CACHE_DIR
-from .tool_index import HELP_PY_RE, HELP_SH_RE, LIVE_WRITE_RE, MAIN_RE, PAID_API_RE
+from .config import get_cache_dir
+from .safety import private_dir, read_capped, write_private
+from .tool_index import HELP_SH_RE, LIVE_WRITE_RE, MAIN_RE, PAID_API_RE, python_handles_help
 
 IGNORE_DIRS = {
     ".git", "__pycache__", ".pytest_cache", "node_modules", "target",
@@ -32,6 +36,9 @@ IGNORE_DIRS = {
 SCRIPT_EXTS = {".py", ".sh", ".bash"}
 MAX_DEFS = 12
 MAX_SH_FUNCS = 10
+MAX_FLAGS = 16
+MAX_SOURCE_BYTES = 2_000_000
+SHELL_SHEBANG_RE = re.compile(r"^#!\s*(?:/usr/bin/env\s+)?(?:\S*/)?(?:ba|da|k|z)?sh\b")
 DOC_LEN = 90
 HOOK_MARK = "# bag-of-tricks-map-hook"
 
@@ -43,12 +50,12 @@ HAZARD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("paid-api", PAID_API_RE),
     ("live-write", LIVE_WRITE_RE),
 ]
-SH_FUNC_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\)\s*\{", re.M)
+SH_FUNC_RE = re.compile(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\([ \t]*\)[ \t]*\n?[ \t]*\{", re.M)
 SH_FLAG_RE = re.compile(r"(?:^|[\s(|])(--[a-z0-9][a-z0-9-]*|-[a-zA-Z])(?=[)\s|=:])")
 
 
 def maps_dir(cache_dir: Path | None = None) -> Path:
-    return (cache_dir or CACHE_DIR) / "maps"
+    return (cache_dir or get_cache_dir()) / "maps"
 
 
 def _fmt_args(fn_args: ast.arguments) -> str:
@@ -63,16 +70,26 @@ def _fmt_args(fn_args: ast.arguments) -> str:
     return ", ".join(names)
 
 
-def _summarize_python(path: Path) -> dict[str, Any]:
-    src = path.read_text(encoding="utf-8", errors="ignore")
+def _capped(items: list[str], limit: int) -> list[str]:
+    """Cut a list and say so: a silent cap reads as "that is everything"."""
+    if len(items) <= limit:
+        return items
+    return items[:limit] + [f"+{len(items) - limit} more"]
+
+
+def _summarize_python(path: Path, max_defs: int = MAX_DEFS, *, root: Path | None = None) -> dict[str, Any]:
+    src = read_capped(path, root=root, max_bytes=MAX_SOURCE_BYTES)
     doc = ""
     defs: list[str] = []
     flags: list[str] = []
     subcmds: list[str] = []
     hazards: set[str] = set()
+    tree: ast.Module | None = None
 
     try:
-        tree = ast.parse(src)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(src)
         raw_doc = ast.get_docstring(tree) or ""
         if raw_doc:
             doc = raw_doc.strip().splitlines()[0].strip()[:DOC_LEN]
@@ -92,10 +109,11 @@ def _summarize_python(path: Path) -> dict[str, Any]:
                     a0 = node.args[0]
                     if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
                         subcmds.append(a0.value)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        tree = None
         doc = "(syntax error during static parse)"
 
-    if MAIN_RE.search(src) and not HELP_PY_RE.search(src):
+    if MAIN_RE.search(src) and not python_handles_help(src, tree):
         hazards.add("runs-on-h")
     for tag, rx in HAZARD_PATTERNS:
         if rx.search(src):
@@ -104,23 +122,23 @@ def _summarize_python(path: Path) -> dict[str, Any]:
     return {
         "kind": "py",
         "doc": doc,
-        "defs": defs[:MAX_DEFS],
-        "flags": sorted(set(flags))[:16],
-        "subcmds": sorted(set(subcmds))[:12],
+        "defs": _capped(defs, max_defs),
+        "flags": _capped(sorted(set(flags)), MAX_FLAGS),
+        "subcmds": _capped(sorted(set(subcmds)), 12),
         "hazards": sorted(hazards),
     }
 
 
-def _summarize_shell(path: Path) -> dict[str, Any]:
-    src = path.read_text(encoding="utf-8", errors="ignore")
+def _summarize_shell(path: Path, max_defs: int = MAX_SH_FUNCS, *, root: Path | None = None) -> dict[str, Any]:
+    src = read_capped(path, root=root, max_bytes=MAX_SOURCE_BYTES)
     doc = ""
     for ln in src.splitlines()[1:10]:
         s = ln.strip()
         if s.startswith("#") and len(s) > 2:
             doc = s.lstrip("#").strip()[:DOC_LEN]
             break
-    funcs = [f"{m.group(1)}()" for m in SH_FUNC_RE.finditer(src)][:MAX_SH_FUNCS]
-    flags = sorted(set(SH_FLAG_RE.findall(src)))[:12]
+    funcs = _capped([f"{m.group(1)}()" for m in SH_FUNC_RE.finditer(src)], max_defs)
+    flags = _capped(sorted(set(SH_FLAG_RE.findall(src))), 12)
     hazards: set[str] = set()
     if not HELP_SH_RE.search(src) and len(src.splitlines()) > 4:
         hazards.add("runs-on-h")
@@ -137,6 +155,45 @@ def _summarize_shell(path: Path) -> dict[str, Any]:
     }
 
 
+def _format_entry(rel: str, s: dict[str, Any]) -> list[str]:
+    hz = " ".join(f"[{h}]" for h in s.get("hazards") or [])
+    out = [f"{rel}  {hz}" if hz else rel]
+    if s.get("doc"):
+        out.append(f"  doc: {s['doc']}")
+    if s.get("subcmds"):
+        out.append(f"  cmds: {', '.join(s['subcmds'])}")
+    if s.get("flags"):
+        out.append(f"  flags: {' '.join(s['flags'])}")
+    if s.get("defs"):
+        out.append(f"  defs: {', '.join(s['defs'])}")
+    return out
+
+
+def _map_single_file(path: Path) -> dict[str, Any]:
+    """Map one script: every public def is listed, nothing is cached or written."""
+    if path.suffix.lower() not in SCRIPT_EXTS:
+        raise ValueError(f"{path}: not a script ({', '.join(sorted(SCRIPT_EXTS))}); use `bag slice --list` or `bag grep`")
+    summarize = _summarize_python if path.suffix.lower() == ".py" else _summarize_shell
+    try:
+        summary = summarize(path, max_defs=10_000)
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot read ({exc.strerror or exc})") from exc
+    text = "\n".join([f"# CODEMAP: {path.name} ({path})", *_format_entry(path.name, summary)]) + "\n"
+    return {"name": path.name, "root": str(path), "map_file": "", "files_total": 1,
+            "parsed": 1, "cached": 0, "chars": len(text), "text": text}
+
+
+def cache_name(root: Path, name: str | None = None) -> str:
+    """File-safe cache key. Without --name, the path hash keeps `a/scripts` and `b/scripts` apart."""
+    if name:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip(".")
+        if not safe:
+            raise ValueError(f"bad map name: {name!r}")
+        return safe
+    base = re.sub(r"[^A-Za-z0-9_.-]+", "_", root.name).strip(".") or "root"
+    return f"{base}-{hashlib.sha1(str(root).encode('utf-8', 'surrogateescape')).hexdigest()[:8]}"
+
+
 def build_repo_map(
     repo_dir: Path,
     *,
@@ -144,9 +201,12 @@ def build_repo_map(
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     root = repo_dir.resolve()
-    repo_name = name or re.sub(r"[^A-Za-z0-9_.-]+", "_", root.name)
-    out_dir = maps_dir(cache_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if root.is_file():
+        return _map_single_file(root)
+    if not root.is_dir():
+        raise FileNotFoundError(str(repo_dir))
+    repo_name = cache_name(root, name)
+    out_dir = private_dir(maps_dir(cache_dir))
     cache_file = out_dir / f"{repo_name}.cache.json"
     map_file = out_dir / f"{repo_name}.map"
 
@@ -154,7 +214,9 @@ def build_repo_map(
     if cache_file.is_file():
         try:
             prev_files = json.loads(cache_file.read_text(encoding="utf-8")).get("files", {})
-        except (OSError, ValueError):
+            if not isinstance(prev_files, dict):
+                prev_files = {}
+        except (OSError, ValueError, AttributeError):
             prev_files = {}
 
     cur_files: dict[str, dict[str, Any]] = {}
@@ -179,7 +241,12 @@ def build_repo_map(
                 cached += 1
                 continue
             parsed += 1
-            summary = _summarize_python(fp) if fp.suffix.lower() == ".py" else _summarize_shell(fp)
+            try:
+                summarize = _summarize_python if fp.suffix.lower() == ".py" else _summarize_shell
+                summary = summarize(fp, root=root)
+            except OSError:
+                # One unreadable file (permissions, a symlink out of the repo, a device) must not kill the map.
+                summary = {"kind": "?", "doc": "(unreadable)", "defs": [], "flags": [], "subcmds": [], "hazards": []}
             cur_files[rel] = {"sig": sig, "summary": summary}
 
     # Format compact human + agent-readable .map
@@ -189,27 +256,15 @@ def build_repo_map(
         "",
     ]
     for rel in sorted(cur_files):
-        s = cur_files[rel]["summary"]
-        hz = " ".join(f"[{h}]" for h in s.get("hazards") or [])
-        hz_str = f"  {hz}" if hz else ""
-        lines.append(f"{rel}{hz_str}")
-        if s.get("doc"):
-            lines.append(f"  doc: {s['doc']}")
-        if s.get("subcmds"):
-            lines.append(f"  cmds: {', '.join(s['subcmds'])}")
-        if s.get("flags"):
-            lines.append(f"  flags: {' '.join(s['flags'])}")
-        if s.get("defs"):
-            lines.append(f"  defs: {', '.join(s['defs'])}")
+        lines.extend(_format_entry(rel, cur_files[rel]["summary"]))
 
     map_text = "\n".join(lines).rstrip() + "\n"
-    tmp_cache = cache_file.with_suffix(".tmp")
-    tmp_cache.write_text(json.dumps({"updated_at": int(time.time()), "root": str(root), "files": cur_files}, indent=2) + "\n", encoding="utf-8")
-    tmp_cache.replace(cache_file)
-
-    tmp_map = map_file.with_suffix(".tmp")
-    tmp_map.write_text(map_text, encoding="utf-8")
-    tmp_map.replace(map_file)
+    # Nothing re-parsed and nothing added or removed: the files on disk are already right.
+    unchanged = parsed == 0 and cur_files.keys() == prev_files.keys() and map_file.is_file()
+    if not unchanged:
+        write_private(cache_file, json.dumps({"updated_at": int(time.time()), "root": str(root), "files": cur_files},
+                                             separators=(",", ":")) + "\n")
+        write_private(map_file, map_text)
 
     return {
         "name": repo_name,
@@ -226,8 +281,9 @@ def build_repo_map(
 def resolve_git_hooks_dir(repo_dir: Path) -> Path | None:
     repo = repo_dir.resolve()
     try:
+        # Not git_cmd(): it hides core.hooksPath, the setting asked for here. rev-parse runs no programs.
         proc = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--git-path", "hooks"],
+            ["git", "-c", "safe.bareRepository=explicit", "-C", str(repo), "rev-parse", "--git-path", "hooks"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -244,22 +300,67 @@ def resolve_git_hooks_dir(repo_dir: Path) -> Path | None:
     return fallback if fallback.is_dir() else None
 
 
-def install_git_hooks(repo_dir: Path, bag_cmd: str = "bag") -> list[str]:
+def add_hook_snippet(hook: Path, marker: str, snippet: str) -> tuple[bool, str | None]:
+    """Put a shell snippet at the top of a git hook, once.
+
+    Returns (changed, problem). A hook that is a symlink, not a regular file, or not a
+    shell script is left alone and named in `problem`: writing bash into a Python hook
+    breaks every commit, and writing through a symlink edits someone else's file.
+    The snippet goes right after the shebang and `set -...` lines so an early `exit`
+    further down cannot skip it. The first edit of an existing hook keeps `<hook>.bag-bak`.
+    """
+    body = snippet.strip("\n") + "\n"
+    if hook.is_symlink():
+        return False, f"{hook.name}: is a symlink, not edited (add the snippet to its target by hand)"
+    if not hook.exists():
+        hook.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+        hook.chmod(0o755)
+        return True, None
+    if not hook.is_file():
+        return False, f"{hook.name}: not a regular file, not edited"
+    try:
+        existing = hook.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False, f"{hook.name}: unreadable or binary hook, not edited"
+    if marker in existing:
+        hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return False, None
+    lines = existing.splitlines(keepends=True)
+    if existing.strip() and lines[0].startswith("#!") and not SHELL_SHEBANG_RE.match(lines[0]):
+        first = lines[0].strip()[:60]
+        return False, f"{hook.name}: not a shell script ({first!r}), not edited"
+    if not existing.strip():
+        new_text = "#!/usr/bin/env bash\n" + body
+    else:
+        if not lines[0].startswith("#!"):  # git runs a hook with no shebang through sh
+            lines.insert(0, "#!/usr/bin/env bash\n")
+        at = 1
+        while at < len(lines) and (lines[at].lstrip().startswith("set -") or not lines[at].strip()):
+            at += 1
+        head = "".join(lines[:at])
+        if not head.endswith("\n"):
+            head += "\n"
+        new_text = head + body + "".join(lines[at:])
+        backup = hook.with_name(hook.name + ".bag-bak")
+        if not backup.exists():
+            backup.write_bytes(existing.encode("utf-8"))
+    hook.write_text(new_text, encoding="utf-8")
+    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return True, None
+
+
+def install_git_hooks(repo_dir: Path, bag_cmd: str = "bag", problems: list[str] | None = None) -> list[str]:
     """Install lightweight background post-commit/post-merge hooks to keep the codemap fresh."""
     git_hooks = resolve_git_hooks_dir(repo_dir)
     if git_hooks is None:
         return []
     installed: list[str] = []
-    snippet = f"\n{HOOK_MARK}\n({bag_cmd} map {str(repo_dir.resolve())!r} >/dev/null 2>&1 &)\n"
+    snippet = f"{HOOK_MARK}\n({shlex.quote(bag_cmd)} map {shlex.quote(str(repo_dir.resolve()))} >/dev/null 2>&1 &)\n"
     for hook_name in ("post-commit", "post-merge"):
         hp = git_hooks / hook_name
-        existing = hp.read_text(encoding="utf-8", errors="ignore") if hp.is_file() else "#!/usr/bin/env bash\n"
-        if HOOK_MARK not in existing:
-            if not existing.strip():
-                existing = "#!/usr/bin/env bash\n"
-            elif not existing.startswith("#!"):
-                existing = "#!/usr/bin/env bash\n" + existing
-            hp.write_text(existing.rstrip() + "\n" + snippet, encoding="utf-8")
+        changed, problem = add_hook_snippet(hp, HOOK_MARK, snippet)
+        if changed:
             installed.append(str(hp))
-        hp.chmod(hp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if problem and problems is not None:
+            problems.append(problem)
     return installed

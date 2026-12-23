@@ -9,9 +9,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .safety import mask, redact, strip_control
+
 DEFAULT_ROWS = 3
 DEFAULT_MAX_COLS = 8
 MAX_CELL_CHARS = 48
+SCHEMA_SAMPLE = 10
+MAX_REDACT_CHARS = 8000
 COMMON_TABLE_KEYS = ("entries", "tools", "items", "results", "records", "rows", "data")
 
 
@@ -27,6 +31,15 @@ def _scalar_type(val: Any) -> str:
     if isinstance(val, str):
         return "str"
     return type(val).__name__
+
+
+def _sample(items: list[Any]) -> list[Any]:
+    """Up to SCHEMA_SAMPLE items from the start, middle and end, so late rows shape the schema too."""
+    n = len(items)
+    if n <= SCHEMA_SAMPLE:
+        return items
+    mid = n // 2
+    return items[:4] + items[mid - 1 : mid + 2] + items[-3:]
 
 
 def infer_schema(val: Any, *, max_keys: int = 12, depth: int = 0, max_depth: int = 4) -> str:
@@ -51,7 +64,7 @@ def infer_schema(val: Any, *, max_keys: int = 12, depth: int = 0, max_depth: int
         n = len(val)
         if n == 0:
             return "array[0]"
-        sample = val[:10]
+        sample = _sample(val)
         if all(isinstance(x, dict) for x in sample):
             merged: dict[str, list[str]] = {}
             for item in sample:
@@ -106,11 +119,22 @@ def _fmt_cell(val: Any, max_len: int = MAX_CELL_CHARS) -> str:
     s = " ".join(s.replace("|", "/").split())
     if max_len <= 0:
         return ""
+    # Redact before cutting: half a token no longer matches its pattern.
+    s = redact(strip_control(s[: max_len + MAX_REDACT_CHARS]))
     if len(s) > max_len:
         if max_len <= 3:
             return s[:max_len]
         s = s[: max_len - 3].rstrip() + "..."
     return s
+
+
+def _table_cell(key: Any, val: Any) -> str:
+    """The table puts name and value in different lines, so test them together for `api_key: value`."""
+    if isinstance(val, str):
+        pair = f'"{key}": "{val[:MAX_REDACT_CHARS]}"'
+        if redact(pair) != pair:
+            val = redact(val) if redact(val) != val else mask(val)
+    return _fmt_cell(val)
 
 
 def _render_table(rows_data: list[dict[str, Any]], *, rows: int, max_cols: int) -> tuple[list[str], list[str], int]:
@@ -134,20 +158,26 @@ def _render_table(rows_data: list[dict[str, Any]], *, rows: int, max_cols: int) 
         sep += " | ---"
     out.append(sep)
     for item in rows_data[:rows]:
-        cells = [_fmt_cell(item.get(c)) for c in cols]
+        cells = [_table_cell(c, item.get(c)) for c in cols]
         if extra_cols:
             cells.append("...")
         out.append(" | ".join(cells))
     return out, cols, extra_cols
 
 
-def peek_json(raw_text: str, *, rows: int = DEFAULT_ROWS, max_cols: int = DEFAULT_MAX_COLS) -> dict[str, Any]:
+def peek_json(raw_text: str | bytes, *, rows: int = DEFAULT_ROWS, max_cols: int = DEFAULT_MAX_COLS) -> dict[str, Any]:
+    if isinstance(raw_text, bytes):
+        raw_text = raw_text.decode("utf-8", errors="replace")
+    raw_text = raw_text.removeprefix("\ufeff")  # UTF-8 BOM; json.loads rejects it
     data = json.loads(raw_text)
-    schema = infer_schema(data, max_keys=max(4, max_cols))
+    schema = redact(infer_schema(data, max_keys=max(4, max_cols)))
     table_key, table_rows = _find_table(data)
     raw_tokens = max(1, (len(raw_text) + 3) // 4) if raw_text else 0
 
     lines: list[str] = [f"Schema: {schema}"]
+    main_list = table_rows if table_rows is not None else data
+    if isinstance(main_list, list) and len(main_list) > SCHEMA_SAMPLE:
+        lines.append(f"(schema from {SCHEMA_SAMPLE} of {len(main_list)} rows: first, middle, last)")
     cols: list[str] = []
     extra_cols = 0
     shown_rows = 0
@@ -164,7 +194,7 @@ def peek_json(raw_text: str, *, rows: int = DEFAULT_ROWS, max_cols: int = DEFAUL
         preview = _fmt_cell(data, max_len=240)
         lines.append(f"Preview: {preview}")
 
-    body = "\n".join(lines) + "\n"
+    body = redact(strip_control("\n".join(lines))) + "\n"
     peek_tokens = max(1, (len(body) + 3) // 4)
     saved_pct = round(max(0.0, (1.0 - peek_tokens / max(1, raw_tokens)) * 100.0), 1)
     header = f"# bag json: {raw_tokens:,} -> {peek_tokens:,} tokens ({saved_pct}% saved)\n"
@@ -175,7 +205,7 @@ def peek_json(raw_text: str, *, rows: int = DEFAULT_ROWS, max_cols: int = DEFAUL
         "table_key": table_key,
         "rows_total": len(table_rows) if table_rows is not None else 0,
         "rows_shown": shown_rows,
-        "columns": cols,
+        "columns": [redact(str(c)) for c in cols],
         "extra_columns": extra_cols,
         "raw_tokens": raw_tokens,
         "peek_tokens": peek_tokens,

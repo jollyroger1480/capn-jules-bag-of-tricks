@@ -17,25 +17,28 @@ from pathlib import Path
 from typing import Any
 
 from .repo_map import build_repo_map
+from .safety import git_cmd, inside, is_secret_name, redact, strip_control
 
 logger = logging.getLogger(__name__)
 
 MAX_CHANGED_PATHS = 12
 MAX_README_BYTES = 1024 * 1024
+MAX_README_LINE = 4000
 DEFAULT_MAX_CHARS = 2400
 MAKE_TARGET_RE = re.compile(r"^(test|check|build|lint)\s*:(?![:+?]?=)", re.M)
 IMAGE_LINE_RE = re.compile(r"^\s*!\[[^\]]*\]\([^)]*\)\s*$")
 BADGE_LINE_RE = re.compile(r"^\s*\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\s*$")
-HTML_TAG_RE = re.compile(r"<[^>]+>")
+# `<` is excluded inside the tag so a run of "<<<<" stays linear.
+HTML_TAG_RE = re.compile(r"<[^<>]+>")
 
 
 def _run_git(repo: Path, args: list[str], *, text: bool = True, timeout: int = 8) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=text,
-        timeout=timeout,
-    )
+    decode: dict[str, Any] = {"encoding": "utf-8", "errors": "replace"} if text else {}
+    return subprocess.run(git_cmd(repo, *args), capture_output=True, timeout=timeout, **decode)
+
+
+def _one_line(text: str) -> str:
+    return strip_control(text).replace("\n", " ")
 
 
 def _git_info(repo: Path) -> dict[str, Any]:
@@ -46,11 +49,13 @@ def _git_info(repo: Path) -> dict[str, Any]:
         "untracked_count": 0,
         "changed_paths": [],
         "recent_commits": [],
+        "git_note": None,
     }
     try:
         top = _run_git(repo, ["rev-parse", "--is-inside-work-tree"])
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("git rev-parse --is-inside-work-tree failed in %s: %s", repo, exc)
+        info["git_note"] = "git timed out" if isinstance(exc, subprocess.TimeoutExpired) else "git unavailable"
         return info
     if top.returncode != 0 or top.stdout.strip() != "true":
         return info
@@ -64,13 +69,15 @@ def _git_info(repo: Path) -> dict[str, Any]:
                 sha = _run_git(repo, ["rev-parse", "--short", "HEAD"])
                 info["branch"] = f"detached@{sha.stdout.strip()}" if sha.returncode == 0 else "detached"
             else:
-                info["branch"] = name
+                info["branch"] = _one_line(name)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("git branch lookup failed in %s: %s", repo, exc)
 
     try:
         st = _run_git(repo, ["status", "--porcelain=v1", "-z"], text=False)
-        if st.returncode == 0 and st.stdout:
+        if st.returncode != 0:
+            info.update(git_note="status failed", dirty_count=None, untracked_count=None)
+        elif st.stdout:
             tokens = st.stdout.split(b"\x00")
             idx = 0
             dirty = 0
@@ -89,24 +96,28 @@ def _git_info(repo: Path) -> dict[str, Any]:
                     untracked += 1
                 else:
                     dirty += 1
-                if code[:1] in ("R", "C") and idx < len(tokens):
+                if ("R" in code or "C" in code) and idx < len(tokens):
                     orig = tokens[idx].decode("utf-8", errors="replace")
                     idx += 1
                     label = f"{code.strip() or 'M'} {orig} -> {rel}"
                 else:
                     label = f"{code.strip() or 'M'} {rel}"
                 if len(changed) < MAX_CHANGED_PATHS:
-                    changed.append(label)
+                    changed.append(_one_line(label))
             info["dirty_count"] = dirty
             info["untracked_count"] = untracked
             info["changed_paths"] = changed
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("git status failed in %s: %s", repo, exc)
+        # Unknown is not clean: never report dirty=0 for a status that did not finish.
+        timed_out = isinstance(exc, subprocess.TimeoutExpired)
+        info.update(git_note="status timed out" if timed_out else "status failed",
+                    dirty_count=None, untracked_count=None)
 
     try:
         lg = _run_git(repo, ["log", "--oneline", "-n", "5"])
         if lg.returncode == 0:
-            info["recent_commits"] = [ln.strip() for ln in lg.stdout.splitlines() if ln.strip()][:5]
+            info["recent_commits"] = [redact(strip_control(ln).strip()) for ln in lg.stdout.split("\n") if ln.strip()][:5]
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("git log failed in %s: %s", repo, exc)
     return info
@@ -185,6 +196,8 @@ def _extract_readme_excerpt(repo: Path, max_chars: int = 280) -> str:
         rp = repo / fn
         if not rp.is_file():
             continue
+        if rp.is_symlink() and (not inside(rp, repo) or is_secret_name(rp.resolve().name)):
+            continue
         heading = ""
         para_lines: list[str] = []
         in_code = False
@@ -196,7 +209,7 @@ def _extract_readme_excerpt(repo: Path, max_chars: int = 280) -> str:
                     if not raw_b:
                         break
                     consumed += len(raw_b)
-                    s = raw_b.decode("utf-8", errors="ignore").strip()
+                    s = strip_control(raw_b.decode("utf-8", errors="ignore")).strip()[:MAX_README_LINE]
                     if s.startswith("```"):
                         in_code = not in_code
                         continue
@@ -228,6 +241,7 @@ def _extract_readme_excerpt(repo: Path, max_chars: int = 280) -> str:
             if para != heading:
                 parts.append(para)
         text = " — ".join(parts) if len(parts) == 2 else (parts[0] if parts else "")
+        text = redact(text)
         if len(text) > max_chars:
             text = text[: max_chars - 3].rstrip() + "..."
         return text
@@ -263,12 +277,13 @@ def build_context_pack(
     codemap = build_repo_map(root, cache_dir=cache_dir)
 
     lines: list[str] = []
+    title = f"# CTX: {_one_line(root.name)} ({_one_line(str(root))})"
     if git["is_git"]:
         branch = git["branch"] or "unknown"
-        status_note = f"dirty={git['dirty_count']}, untracked={git['untracked_count']}"
-        lines.append(f"# CTX: {root.name} ({root}) | branch: {branch} | {status_note}")
+        status_note = git["git_note"] or f"dirty={git['dirty_count']}, untracked={git['untracked_count']}"
+        lines.append(f"{title} | branch: {branch} | {status_note}")
     else:
-        lines.append(f"# CTX: {root.name} ({root}) | non-git directory")
+        lines.append(f"{title} | {git['git_note'] or 'non-git directory'}")
 
     if readme_excerpt:
         lines.append(f"README: {readme_excerpt}")
@@ -312,6 +327,7 @@ def build_context_pack(
         "untracked_count": git["untracked_count"],
         "changed_paths": git["changed_paths"],
         "recent_commits": git["recent_commits"],
+        "git_note": git["git_note"],
         "test_commands": test_cmds,
         "readme_excerpt": readme_excerpt,
         "map_file": codemap["map_file"],

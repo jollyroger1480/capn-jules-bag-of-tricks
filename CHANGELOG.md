@@ -1,0 +1,63 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [2.2.0] - 2026-12-23
+
+### Added
+
+- `bag grep`: content search grouped per file and tagged with the enclosing function or class.
+- `bag refs`: where a symbol is defined and who uses it.
+- `bag tree`: compact directory tree with file counts and sizes.
+- `bag outline`: headings, keys, or symbols of one file.
+- `bag csv`: column profile and sample rows of a CSV or TSV.
+- `bag recent`: uncommitted paths, last commits, and recently modified files.
+- `bag run`: runs a command and prints only its result, errors, and last lines.
+- `bag slice` takes several symbols, line ranges like `120-180`, and `--callers`.
+- `bag map` works on a single script and lists every public def in it.
+- `bag scrub` works on a single file, takes `--strict`, and honours a `bag-scrub: allow` comment on a line.
+- `python3 -m bag_of_tricks` runs the CLI.
+
+### Changed
+
+- `bag find` and `bag tool` say how many hits were cut, and suggest `bag grep` when there are none.
+- `bag` starts faster: each command loads only the modules it uses.
+- `bag refresh` reuses the rows of unchanged scripts, and the tool index is rebuilt once it is a day old (`max_age_sec`).
+- `bag scrub` always lists files it could not scan. They fail the scan only with `--staged` or `--strict`.
+- `bag scrub` scans files up to 20 MB, and also scans backup copies such as `*.bak`.
+- A `--config` file that is missing or not valid JSON is an error. Before, the defaults were used without a word.
+- `bag hooks install` leaves symlinked and non-shell hooks alone, reports them, and exits 1. The first edit of an existing hook keeps a backup.
+- `bag fleet pick` warns when no awake host meets the limits.
+
+### Fixed
+
+- `bag diff` counts a deleted line under the function it was in, using line numbers of the new file.
+- `bag diff --staged` names functions from the staged version, not from the working tree.
+- `bag diff` handles merge conflicts, quoted file names, non-UTF-8 files, and runs from a subfolder.
+- `bag ctx` says when `git status` failed or timed out instead of reporting a clean repo.
+- `bag log` finds more error shapes, keeps a traceback through its last line, and respects `--max-lines` exactly.
+- `bag json` accepts a UTF-8 BOM and samples the start, middle, and end of long lists.
+- `bag tool` keeps danger flags found late in long scripts, and no longer takes `df -h` in a script for help handling.
+- `bag scrub` no longer takes product names such as `sk-6000-ergonomic-keyboard` for API keys.
+- `bag fleet pick` no longer treats an idle host with load 0.0 as unknown.
+- `bag fleet sync` reports a timeout on one host and carries on with the rest.
+- `bag media` reports a failure when ffmpeg wrote no image.
+- Folders with the same name no longer share one codemap file.
+- Codemaps follow `BAG_OF_TRICKS_CACHE_DIR` when it is set after import.
+
+### Security
+
+- One shared module, `safety.py`, holds the secret file names, secret patterns, redaction, git options, and private file writes.
+- Every command that prints file content, command output, or commit messages masks secrets in it, including the whole body of a private key.
+- `bag slice` refuses secret files such as `.env` and exits 2. The new `csv` and `outline` commands do the same.
+- `ctx`, `diff`, and `scrub --staged` no longer run programs named in a repo's own git config: fsmonitor, hooks, diff drivers, filters, gpg, and fetch transports.
+- Terminal escape codes in file names, commit messages, and README text are removed before printing.
+- Symlinks that lead out of a project are not read by `ctx`, `map`, or `find`.
+- Hosts from the config cannot be read as `ssh` or `rsync` options.
+- `bag fleet sync` excludes more kinds of secret files.
+- Indexes, codemaps, and run logs are readable only by their owner.
+- `bag guard` passes the lock to the job, so killing the wrapper does not free the lock early. It also forwards SIGHUP.
+
+## [2.1.0] - 2026-12-22
+
+- First public release.

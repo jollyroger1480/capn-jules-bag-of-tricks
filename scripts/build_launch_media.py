@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build editorial infographics + ~60s 1980s retro hacker launch film for Cap'n Jules' Bag of Tricks v2.1.
+"""Build editorial infographics + ~60s 1980s retro hacker launch film for Cap'n Jules' Bag of Tricks v2.2.
 
 Zero paid APIs, CPU-only:
   - Editorial cards (1600x900) rendered natively with Pillow (zero AI text gibberish)
@@ -117,7 +117,7 @@ def build_benchmark_card() -> Path:
     im = make_bg(W, H)
     d = ImageDraw.Draw(im)
 
-    d.text((80, 40), "CAP'N JULES' BAG OF TRICKS  //  v2.1 LOCAL BENCHMARK", font=font(FONT_MONO, 21), fill=GOLD)
+    d.text((80, 40), "CAP'N JULES' BAG OF TRICKS  //  v2.2 LOCAL BENCHMARK", font=font(FONT_MONO, 21), fill=GOLD)
     d.text((80, 74), "99.8% Fewer Tokens Before Line 1 of Code", font=font(FONT_BOLD, 50), fill=WHITE)
     d.text(
         (80, 138),
@@ -198,7 +198,7 @@ def build_benchmark_card() -> Path:
     )
     d.text(
         (110, 796),
-        "17 cmds: find tool ctx map slice diff json log ports media guard fleet scrub hooks doctor refresh bench  |  MIT",
+        "24 cmds: ctx find tool grep refs tree outline csv recent run map slice diff json log ports media + 7 more  |  MIT",
         font=font(FONT_MONO, 16),
         fill=GOLD,
     )
@@ -214,7 +214,7 @@ def build_architecture_card() -> Path:
     im = make_bg(W, H)
     d = ImageDraw.Draw(im)
 
-    d.text((80, 38), "CAP'N JULES' BAG OF TRICKS  //  v2.1 ARCHITECTURE & AGENT SKILLS", font=font(FONT_MONO, 21), fill=CYAN)
+    d.text((80, 38), "CAP'N JULES' BAG OF TRICKS  //  v2.2 ARCHITECTURE & AGENT SKILLS", font=font(FONT_MONO, 21), fill=CYAN)
     d.text((80, 72), "Build the Map Once. Wire Every Agent in One File.", font=font(FONT_BOLD, 44), fill=WHITE)
 
     rrect(d, [80, 144, 770, 440], 18, CARD_BG, outline=CYAN, width=2)
@@ -260,7 +260,7 @@ def build_architecture_card() -> Path:
     rrect(d, [80, 482, 1520, 738], 18, (16, 23, 35), outline=GREEN, width=2)
     d.text(
         (110, 498),
-        "ONE CLI FOR EVERY AI AGENT  |  v2.1 TOOLKIT (3 PILLARS, 17 COMMANDS)  |  0.19s WARM SSH REFRESH",
+        "ONE CLI FOR EVERY AI AGENT  |  v2.2 TOOLKIT (3 PILLARS, 24 COMMANDS)  |  0.19s WARM SSH REFRESH",
         font=font(FONT_MONO, 18),
         fill=GREEN,
     )
@@ -1062,7 +1062,7 @@ def build_launch_video() -> Path:
     def draw_top_bar(d: ImageDraw.ImageDraw, sec_label: str, t: float) -> None:
         d.rectangle([0, 0, W, 52], fill=(6, 18, 12, 235))
         d.line([(0, 52), (W, 52)], fill=CRT_GREEN_DIM, width=2)
-        d.text((34, 14), "BAG-OS v2.1 // PIRATE MAINFRAME", font=f_bar, fill=CRT_GREEN)
+        d.text((34, 14), "BAG-OS v2.2 // PIRATE MAINFRAME", font=f_bar, fill=CRT_GREEN)
         draw_centered_ov(d, sec_label, 14, f_bar, CRT_CYAN)
         tc = f"FTS5 OK  |  TC 00:{t:05.2f}"
         bb = d.textbbox((0, 0), tc, font=f_bar)
@@ -1079,7 +1079,7 @@ def build_launch_video() -> Path:
             # SCENE 1: BIOS / DIAL-UP BOOT & TOKEN BURN
             lt = t / max(0.1, s1_end)
             draw_top_bar(d, "SEC 01: BIOS BOOT & TOKEN BURN", t)
-            draw_crt_window(d, (110, 84, 1810, 996), "BAG-OS v2.1 // PIRATE MAINFRAME // 2400 BAUD DIAL-UP", CRT_GREEN, f_title=f_tag)
+            draw_crt_window(d, (110, 84, 1810, 996), "BAG-OS v2.2 // PIRATE MAINFRAME // 2400 BAUD DIAL-UP", CRT_GREEN, f_title=f_tag)
 
             # Left: ASCII Jolly Roger pirate skull banner
             rrect(d, [148, 166, 704, 676], 12, (4, 14, 10, 230), outline=CRT_GREEN_MID, width=2)
@@ -1424,7 +1424,7 @@ def build_launch_video() -> Path:
             draw_centered_ov(d, "32,085  ->  68 TOKENS", 94, font(FONT_BOLD, 74), CRT_GREEN)
             draw_centered_ov(d, "99.8% SAVED  //  1.37 ms SQLite FTS5  //  0.19s WARM FLEET", 184, f_tag, CRT_CYAN)
 
-            draw_crt_window(d, (110, 246, 1810, 748), "CAP'N JULES' BAG OF TRICKS v2.1 // SIGN-OFF", CRT_GREEN, f_title=f_tag)
+            draw_crt_window(d, (110, 246, 1810, 748), "CAP'N JULES' BAG OF TRICKS v2.2 // SIGN-OFF", CRT_GREEN, f_title=f_tag)
             out_lines = [
                 ("> git clone https://github.com/jollyroger1480/", CRT_AMBER),
                 ("    capn-jules-bag-of-tricks.git", CRT_AMBER),

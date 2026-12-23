@@ -13,6 +13,12 @@ No pip packages. No background daemon chewing your drives. Pure Python stdlib + 
 > - **Bitcoin (BTC):** `bc1qydycnf5pjhez5d0mrgmmumyv2g5nc63mwet89j`
 > - **Follow along:** [@jollyroger1480 on X](https://x.com/jollyroger1480)
 
+## 60-Second Launch Demo (1080p)
+
+<video src="https://raw.githubusercontent.com/jollyroger1480/capn-jules-bag-of-tricks/main/media/capn_jules_bag_of_tricks_launch_1080p.mp4" controls width="100%"></video>
+
+- Direct video: [capn_jules_bag_of_tricks_launch_1080p.mp4](https://github.com/jollyroger1480/capn-jules-bag-of-tricks/raw/main/media/capn_jules_bag_of_tricks_launch_1080p.mp4) · [English `.srt`](media/capn_jules_bag_of_tricks_launch.srt)
+
 ## The problem
 
 Open a fresh session with Claude Code, Antigravity, Cursor, Grok, or Codex on a multi-project rig and the same things eat your context window before real work starts:

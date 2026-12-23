@@ -6,4 +6,5 @@ dist/
 build/
 media/_*
 media/*.mp4
+!media/capn_jules_bag_of_tricks_launch_1080p.mp4
 *.bak

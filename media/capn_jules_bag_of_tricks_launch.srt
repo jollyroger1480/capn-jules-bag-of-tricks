@@ -1,23 +1,23 @@
 1
-00:00:00,400 --> 00:00:08,800
-Your AI agent burns 32,106 tokens finding folders, loading tool schemas, reading whole scripts, and parsing messy logs.
+00:00:00,350 --> 00:00:10,100
+Boot up an agent, and it burns 32,085 tokens hunting folders, dumping schemas, and scrolling logs before line one.
 
 2
-00:00:09,100 --> 00:00:19,025
-bag find, tool, and ctx run SQLite FTS5 in 1.07 ms, stamp danger flags, and leave 151 tokens.
+00:00:10,340 --> 00:00:23,815
+Two small JSON caches and SQLite FTS5 drop that to 68 tokens in 1.37 ms, and stop risky -h scripts before they fire.
 
 3
-00:00:19,325 --> 00:00:29,425
-bag map, slice, diff, log, and json trim bloat fast: 89.4% off slices, 98.9% off diffs, 99.4% off logs.
+00:00:24,055 --> 00:00:32,855
+Slice pulls one function instead of the whole file. Diff strips lockfiles, and log zaps noisy builds down to the real error.
 
 4
-00:00:29,725 --> 00:00:39,550
-bag guard locks GPU and CPU jobs with flock. fleet picks quiet boxes. scrub, hooks, doctor, ports, and media catch leaks and bad video encodes.
+00:00:33,095 --> 00:00:43,845
+Fleet scans every box on the network and picks the quietest one. Guard locks GPU jobs with flock, while scrub and media flag leaks or bad encodes.
 
 5
-00:00:39,850 --> 00:00:47,600
-Drop AGENTS_SNIPPET.md and the agent skill into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. One rule keeps sessions lean.
+00:00:44,085 --> 00:00:56,535
+Drops into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. Snap in ast-grep, difft, scc, fd, yq, sd, biome, repomix, plus serena.
 
 6
-00:00:47,900 --> 00:00:57,675
-Zero pip installs, Python 3.9+ stdlib, MIT licensed. Run ./install.sh --systemd for the 4:15 AM timer, then bag bench.
+00:00:56,775 --> 00:01:06,625
+Zero pip installs, MIT licensed. Clone it, run ./install.sh, then fire up bag bench in 30 seconds.

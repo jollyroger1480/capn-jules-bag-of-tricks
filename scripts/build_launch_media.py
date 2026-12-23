@@ -1,45 +1,79 @@
 #!/usr/bin/env python3
-"""Build crisp editorial infographics + ~60s 1080p@30fps launch film for Cap'n Jules' Bag of Tricks v2.1.
+"""Build editorial infographics + ~60s 1980s retro hacker launch film for Cap'n Jules' Bag of Tricks v2.1.
 
 Zero paid APIs, CPU-only:
   - Editorial cards (1600x900) rendered natively with Pillow (zero AI text gibberish)
-  - Voiceover rendered locally with Kokoro neural TTS (CPU, HIP/CUDA hidden)
-  - Subtle cinematic SFX & room tone mixed to -14.0 LUFS / -2.0 dBTP via FFmpeg
-  - Video encoded to 1920x1080@30fps CFR H.264 High@L4.1 BT.709 +faststart + embedded English SRT
+  - 1980s WarGames / TRON / Hackers CRT film (1920x1080@30fps) with TRON horizon grid,
+    scanlines, phosphor glow, pirate skull BIOS boot, token odometer, NORAD radar, and cartridges
+  - Procedural 112 BPM D-minor analog synthwave + retro terminal SFX (numpy + soundfile)
+  - Voiceover rendered locally with Kokoro neural TTS (CPU, HIP/CUDA hidden, speed=1.06)
+  - Two-pass loudnorm mastering to -14.0 LUFS / -2.0 dBTP via FFmpeg
+  - Video encoded to H.264 High@L4.1 CFR BT.709 +faststart + embedded English SRT
 """
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import numpy as np
+import soundfile as sf
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 REPO = Path(__file__).resolve().parent.parent
 MEDIA = REPO / "media"
 MEDIA.mkdir(parents=True, exist_ok=True)
-SFX_DIR = Path(os.environ["BAG_SFX_DIR"]) if os.environ.get("BAG_SFX_DIR") else None
 
 FONT_BOLD = os.environ.get("BAG_FONT_BOLD") or "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_REG = os.environ.get("BAG_FONT_REG") or "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_MONO = os.environ.get("BAG_FONT_MONO") or "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
 FONT_MONO_REG = os.environ.get("BAG_FONT_MONO_REG") or "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
-# Palette: Deep Obsidian + Pirate Brass Gold + Electric Cyan + Alert Crimson
+# Static card palette: Deep Obsidian + Pirate Brass Gold + Electric Cyan + Alert Crimson
 BG_TOP = (9, 12, 18)
 BG_BOT = (15, 20, 30)
 CARD_BG = (19, 25, 36)
 CARD_BORDER = (46, 58, 78)
 GOLD = (245, 194, 78)
-GOLD_SOFT = (186, 144, 58)
 CYAN = (74, 210, 255)
 RED = (242, 78, 86)
 GREEN = (74, 222, 142)
 WHITE = (244, 247, 252)
 MUTED = (152, 165, 186)
+
+# Retro 1980s CRT palette (#040a07 obsidian + phosphor green/cyan/amber/crimson)
+CRT_BG = (4, 10, 7)
+CRT_PANEL = (6, 17, 12)
+CRT_PANEL_ALT = (8, 22, 17)
+CRT_BAR = (10, 29, 20)
+CRT_GREEN = (57, 255, 138)
+CRT_GREEN_MID = (32, 196, 104)
+CRT_GREEN_DIM = (18, 92, 54)
+CRT_CYAN = (64, 238, 255)
+CRT_CYAN_DIM = (16, 94, 112)
+CRT_AMBER = (255, 196, 68)
+CRT_RED = (255, 68, 82)
+CRT_RED_DARK = (46, 10, 14)
+CRT_WHITE = (228, 255, 240)
+CRT_MUTED = (118, 172, 146)
+
+SKULL_ASCII = [
+    "  __         ______         __  ",
+    r"  \ \     .-'      '-.     / /  ",
+    r"   \ \   /   _    _   \   / /   ",
+    r"    \ \ |   (o)  (o)   | / /    ",
+    r"     \ \|      /\      |/ /     ",
+    r"      \ |   \______/   | /      ",
+    r"      / \    ||||||    / \      ",
+    r"     / / '-..______..-' \ \     ",
+    r"    /_/                  \_\    ",
+]
 
 
 def font(path: str, size: int) -> ImageFont.FreeTypeFont:
@@ -83,9 +117,8 @@ def build_benchmark_card() -> Path:
     im = make_bg(W, H)
     d = ImageDraw.Draw(im)
 
-    # Header
     d.text((80, 40), "CAP'N JULES' BAG OF TRICKS  //  v2.1 LOCAL BENCHMARK", font=font(FONT_MONO, 21), fill=GOLD)
-    d.text((80, 74), "99.5% Fewer Tokens Before Line 1 of Code", font=font(FONT_BOLD, 50), fill=WHITE)
+    d.text((80, 74), "99.8% Fewer Tokens Before Line 1 of Code", font=font(FONT_BOLD, 50), fill=WHITE)
     d.text(
         (80, 138),
         "Reproducible: ./bin/bag bench --projects 100 --tools 150   |   Python 3.9+ stdlib   |   Zero pip deps",
@@ -96,13 +129,13 @@ def build_benchmark_card() -> Path:
     # Left card: BEFORE
     rrect(d, [80, 190, 770, 548], 20, CARD_BG, outline=(110, 42, 48), width=2)
     d.text((112, 214), "BEFORE: BLIND AGENT SEARCH", font=font(FONT_MONO, 21), fill=RED)
-    d.text((112, 250), "32,106", font=font(FONT_BOLD, 74), fill=RED)
+    d.text((112, 250), "32,085", font=font(FONT_BOLD, 74), fill=RED)
     d.text((412, 288), "tokens / turn", font=font(FONT_REG, 24), fill=MUTED)
 
     rrect(d, [112, 348, 738, 392], 10, (36, 42, 56))
     rrect(d, [112, 348, 376, 392], 10, (220, 72, 82))
     rrect(d, [380, 348, 738, 392], 10, (176, 52, 68))
-    d.text((126, 360), "Manifests: 13,663", font=font(FONT_MONO, 16), fill=WHITE)
+    d.text((126, 360), "Manifests: 13,642", font=font(FONT_MONO, 16), fill=WHITE)
     d.text((394, 360), "MCP + CLI Schemas: 18,443", font=font(FONT_MONO, 16), fill=WHITE)
 
     bullets_before = [
@@ -119,15 +152,17 @@ def build_benchmark_card() -> Path:
     # Right card: AFTER
     rrect(d, [830, 190, 1520, 548], 20, CARD_BG, outline=(62, 152, 112), width=2)
     d.text((862, 214), "AFTER: bag find + bag tool", font=font(FONT_MONO, 21), fill=GREEN)
-    d.text((862, 250), "151", font=font(FONT_BOLD, 74), fill=GREEN)
-    d.text((1026, 288), "tokens  (99.5% saved)", font=font(FONT_BOLD, 24), fill=GOLD)
+    f_after_num = font(FONT_BOLD, 74)
+    d.text((862, 250), "68", font=f_after_num, fill=GREEN)
+    num_w = d.textbbox((0, 0), "68", font=f_after_num)[2]
+    d.text((862 + num_w + 22, 288), "tokens  (99.8% saved)", font=font(FONT_BOLD, 24), fill=GOLD)
 
     rrect(d, [862, 348, 1488, 392], 10, (32, 40, 52))
-    rrect(d, [862, 348, 878, 392], 6, GREEN)
-    d.text((892, 360), "151 tok (0.47% of original)  |  1.07 ms FTS5", font=font(FONT_MONO, 16), fill=WHITE)
+    rrect(d, [862, 348, 874, 392], 6, GREEN)
+    d.text((892, 360), "68 tok (0.21% of original)  |  1.37 ms FTS5", font=font(FONT_MONO, 16), fill=WHITE)
 
     bullets_after = [
-        "bag find: FTS5 + mtime cache (1.07 ms lookup)",
+        "bag find: FTS5 + mtime cache (1.37 ms lookup)",
         "bag tool: static AST danger flags (never runs -h)",
         "bag ctx: ~400-tok cold-start pack for any repo",
         "bag refresh: 0.19s over SSH, 4:15 AM timer",
@@ -137,9 +172,9 @@ def build_benchmark_card() -> Path:
         d.text((862, y), "+", font=font(FONT_MONO, 20), fill=GREEN)
         d.text((892, y), b, font=font(FONT_REG, 19), fill=WHITE)
 
-    # v2.1 Measured Savings Row (4 cards)
+    # Measured Savings Row (4 cards)
     suite = [
-        ("find + tool", "99.5% saved", "32,106 -> 151 tok", "1.07 ms SQLite FTS5", GREEN),
+        ("find + tool", "99.8% saved", "32,085 -> 68 tok", "1.37 ms SQLite FTS5", GREEN),
         ("diff (AST)", "98.9% saved", "23,779 -> ~266 tok", "symbol-mapped budget", GOLD),
         ("log (compact)", "99.4% saved", "7,845 -> 48 tok", "ANSI / \\r / err windows", CYAN),
         ("slice (AST)", "89.4% saved", "1,359 -> 144 tok", "1 symbol + imports", GREEN),
@@ -154,11 +189,10 @@ def build_benchmark_card() -> Path:
         d.text((sx + 20, 686), detail2, font=font(FONT_MONO_REG, 14), fill=MUTED)
         sx += cw + 24
 
-    # Footer strip (two clean lines)
     rrect(d, [80, 742, 1520, 846], 14, (14, 19, 28), outline=CARD_BORDER, width=1)
     d.text(
         (110, 760),
-        "OPTIONAL CLIs:  ast-grep (AST) · difft (diffs) · scc (stats)   |   bag json -89.1%   |   bag guard PEP-446 flock",
+        "9 COMPANIONS:  ast-grep · difft · scc · fd · yq · sd · biome · repomix · serena   |   bag json -89.1%",
         font=font(FONT_MONO, 16),
         fill=CYAN,
     )
@@ -183,7 +217,6 @@ def build_architecture_card() -> Path:
     d.text((80, 38), "CAP'N JULES' BAG OF TRICKS  //  v2.1 ARCHITECTURE & AGENT SKILLS", font=font(FONT_MONO, 21), fill=CYAN)
     d.text((80, 72), "Build the Map Once. Wire Every Agent in One File.", font=font(FONT_BOLD, 44), fill=WHITE)
 
-    # Box 1: Location Index
     rrect(d, [80, 144, 770, 440], 18, CARD_BG, outline=CYAN, width=2)
     d.text((110, 166), "1. FLEET LOCATION CACHE", font=font(FONT_MONO, 22), fill=CYAN)
     d.text((110, 198), "locations.json  +  search.db (loc_fts)", font=font(FONT_MONO_REG, 18), fill=GOLD)
@@ -191,13 +224,12 @@ def build_architecture_card() -> Path:
         "• Local project roots, model dirs & static paths",
         "• Optional SSH hosts via ionice -c 3 nice -n 19",
         "• Incremental (dir_mtime, manifest_mtime) skip",
-        "• SQLite FTS5 BM25 + prefix lookup (1.07 ms)",
+        "• SQLite FTS5 BM25 + prefix lookup (1.37 ms)",
         "• ./install.sh --systemd -> 4:15 AM (CPUQuota=15%)",
     ]
     for i, ln in enumerate(loc_lines):
         d.text((110, 240 + i * 36), ln, font=font(FONT_REG, 20), fill=WHITE)
 
-    # Box 2: Tool Index
     rrect(d, [830, 144, 1520, 440], 18, CARD_BG, outline=GOLD, width=2)
     d.text((860, 166), "2. STATIC CLI + MCP TOOL CACHE", font=font(FONT_MONO, 22), fill=GOLD)
     d.text((860, 198), "tools.json  +  search.db (tool_fts)", font=font(FONT_MONO_REG, 18), fill=CYAN)
@@ -220,17 +252,15 @@ def build_architecture_card() -> Path:
         d.text((px + 10, 395), label, font=pf, fill=col)
         px += bw + 10
 
-    # Arrows down to v2.1 suite
     d.line([(425, 440), (425, 470)], fill=CYAN, width=4)
     d.polygon([(413, 462), (437, 462), (425, 478)], fill=CYAN)
     d.line([(1175, 440), (1175, 470)], fill=GOLD, width=4)
     d.polygon([(1163, 462), (1187, 462), (1175, 478)], fill=GOLD)
 
-    # Unified v2.1 3-Pillar CLI Box
     rrect(d, [80, 482, 1520, 738], 18, (16, 23, 35), outline=GREEN, width=2)
     d.text(
         (110, 498),
-        "ONE CLI FOR EVERY AI AGENT  —  v2.1 TOOLKIT (3 PILLARS, 17 COMMANDS)  +  OPTIONAL: ast-grep · difft · scc",
+        "ONE CLI FOR EVERY AI AGENT  |  v2.1 TOOLKIT (3 PILLARS, 17 COMMANDS)  |  0.19s WARM SSH REFRESH",
         font=font(FONT_MONO, 18),
         fill=GREEN,
     )
@@ -240,7 +270,7 @@ def build_architecture_card() -> Path:
             "P1 DISCOVERY",
             CYAN,
             [
-                ("find", "1.07 ms FTS5", CYAN),
+                ("find", "1.37 ms FTS5", CYAN),
                 ("tool", "AST danger flags", GOLD),
                 ("ctx", "~400-tok start", CYAN),
                 ("refresh", "mtime + SSH", GREEN),
@@ -289,11 +319,10 @@ def build_architecture_card() -> Path:
             d.text((bx + 12, cy + 7), cname, font=f_cmd, fill=col)
             d.text((bx + 12, cy + 30), cdesc, font=f_desc, fill=MUTED)
 
-    # Agent skills & snippet bar
     d.text(
         (80, 756),
-        "DROP-IN: AGENTS_SNIPPET.md + SKILL  |  OPTIONAL CLIs: ast-grep · difft · scc  |  PY 3.9+ STDLIB  |  MIT",
-        font=font(FONT_MONO, 16),
+        "DROP-IN: AGENTS_SNIPPET.md + SKILL  |  9 CLIs: ast-grep · difft · scc · fd · yq · sd · biome · repomix · serena  |  MIT",
+        font=font(FONT_MONO, 15),
         fill=GOLD,
     )
     agents = ["Claude Code", "Antigravity", "Cursor", "Codex", "Grok", "Hermes"]
@@ -317,44 +346,291 @@ def ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t) ** 3
 
 
-def synth_voiceover(vo_wav: Path, srt_path: Path) -> tuple[float, list[tuple[float, float, Path, str]]]:
-    """Synthesize ~58-65s narration using local Kokoro neural TTS (strictly CPU-only)."""
-    # Pairs of (tts_text, subtitle_text) so pronunciation stays crisp and SRT stays exact.
+def ease_out_expo(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1.0 if t >= 1.0 else 1.0 - 2.0 ** (-10.0 * t)
+
+
+def add_sfx(buf: np.ndarray, start_s: float, sig: np.ndarray, gain: float = 1.0, pan: float = 0.0) -> None:
+    """Mix a mono or stereo SFX signal into stereo float32 buf at start_s."""
+    sr = 48000
+    idx = int(round(start_s * sr))
+    if idx >= len(buf) or idx + len(sig) <= 0:
+        return
+    src_s = max(0, -idx)
+    dst_s = max(0, idx)
+    n = min(len(sig) - src_s, len(buf) - dst_s)
+    if n <= 0:
+        return
+    if sig.ndim == 1:
+        lg = gain * math.cos((pan + 1.0) * math.pi / 4.0)
+        rg = gain * math.sin((pan + 1.0) * math.pi / 4.0)
+        seg = sig[src_s : src_s + n]
+        buf[dst_s : dst_s + n, 0] += seg * lg
+        buf[dst_s : dst_s + n, 1] += seg * rg
+    else:
+        buf[dst_s : dst_s + n] += sig[src_s : src_s + n] * gain
+
+
+def _bandlimited_saw(phase: np.ndarray, cutoff_env: np.ndarray, n_harm: int = 9) -> np.ndarray:
+    """Warm alias-free additive sawtooth with dynamic low-pass envelope."""
+    out = np.zeros_like(phase, dtype=np.float32)
+    for k in range(1, n_harm + 1):
+        amp = np.exp(-k * (1.0 - cutoff_env) * 0.58) / k
+        out += (amp * np.sin(k * phase)).astype(np.float32)
+    return out * 0.52
+
+
+def synth_80s_synthwave_and_sfx(total_dur: float, scene_starts: list[float]) -> np.ndarray:
+    """Generate a procedural 112 BPM D-minor 1980s synthwave bed + subtle terminal SFX (48 kHz stereo)."""
+    sr = 48000
+    n_samples = int(round(total_dur * sr))
+    music = np.zeros((n_samples, 2), dtype=np.float32)
+    sfx = np.zeros((n_samples, 2), dtype=np.float32)
+
+    bpm = 112.0
+    beat_s = 60.0 / bpm
+    step_s = beat_s / 4.0  # 16th note
+    bar_s = beat_s * 4.0
+
+    # Classic D-minor WarGames / TRON progression: Dm -> Bb -> C -> Am
+    progression = [
+        (73.42, [293.66, 349.23, 440.00]),  # Dm
+        (58.27, [233.08, 293.66, 349.23]),  # Bb
+        (65.41, [261.63, 329.63, 392.00]),  # C
+        (55.00, [220.00, 261.63, 329.63]),  # Am
+    ]
+    arp_mults = [1.0, 1.0, 2.0, 1.0, 1.5, 1.0, 2.0, 1.0] * 2
+
+    rng = np.random.default_rng(1983)
+
+    # 1. Driving 16th-note rolling analog bassline + warm detuned Juno pad chords
+    n_bars = int(math.ceil(total_dur / bar_s))
+    for bar in range(n_bars):
+        root_hz, chord = progression[bar % 4]
+        bar_t0 = bar * bar_s
+
+        # Warm stereo pad chord per bar (low-harmonics dual detuned saw)
+        pad_len = int(round(bar_s * sr))
+        t_pad = np.arange(pad_len, dtype=np.float32) / sr
+        env_pad = np.minimum(1.0, t_pad / 0.25) * np.minimum(1.0, (bar_s - t_pad) / 0.28)
+        env_pad = np.clip(env_pad, 0.0, 1.0)
+        pad_l = np.zeros(pad_len, dtype=np.float32)
+        pad_r = np.zeros(pad_len, dtype=np.float32)
+        for ch_hz in chord:
+            fl = ch_hz * (2.0 ** (-5.5 / 1200.0))
+            fr = ch_hz * (2.0 ** (5.5 / 1200.0))
+            ph_l = 2.0 * np.pi * fl * (t_pad + bar_t0)
+            ph_r = 2.0 * np.pi * fr * (t_pad + bar_t0)
+            for k, a in ((1, 0.45), (2, 0.20), (3, 0.08), (4, 0.035)):
+                pad_l += a * np.sin(k * ph_l)
+                pad_r += a * np.sin(k * ph_r)
+        pad_st = np.stack([pad_l * env_pad, pad_r * env_pad], axis=1) * 0.065
+        add_sfx(music, bar_t0, pad_st, gain=1.0)
+
+        # 16th-note analog bassline
+        note_len = int(round(step_s * 0.92 * sr))
+        t_n = np.arange(note_len, dtype=np.float32) / sr
+        amp_env = np.minimum(1.0, t_n / 0.004) * np.exp(-t_n * 11.5)
+        flt_env = np.exp(-t_n * 16.0)
+        for st in range(16):
+            st_t = bar_t0 + st * step_s
+            if st_t >= total_dur:
+                break
+            freq = root_hz * arp_mults[st]
+            ph = 2.0 * np.pi * freq * t_n
+            saw = _bandlimited_saw(ph, flt_env, n_harm=8)
+            sub = 0.50 * np.sin(ph)
+            accent = 1.0 if st % 4 == 0 else (0.78 if st % 2 == 0 else 0.62)
+            note = np.tanh((saw + sub) * 1.15) * amp_env * accent * 0.24
+            pan = -0.18 if (st % 2 == 0) else 0.18
+            add_sfx(music, st_t, note, gain=1.0, pan=pan)
+
+        # Kick (four-on-the-floor, punchy 80s analog)
+        kick_len = int(round(0.20 * sr))
+        t_k = np.arange(kick_len, dtype=np.float32) / sr
+        k_freq = 44.0 + 108.0 * np.exp(-t_k * 34.0)
+        k_phase = 2.0 * np.pi * np.cumsum(k_freq) / sr
+        kick = np.sin(k_phase) * np.exp(-t_k * 16.0) * 0.34
+        for beat in range(4):
+            add_sfx(music, bar_t0 + beat * beat_s, kick, gain=1.0, pan=0.0)
+
+        # Retro gated snare on beats 2 and 4
+        sn_len = int(round(0.17 * sr))
+        t_s = np.arange(sn_len, dtype=np.float32) / sr
+        noise = rng.standard_normal(sn_len).astype(np.float32)
+        # Rough band-pass via smoothing difference
+        k_lo = np.ones(5, dtype=np.float32) / 5.0
+        k_hi = np.ones(22, dtype=np.float32) / 22.0
+        bp = np.convolve(noise, k_lo, mode="same") - np.convolve(noise, k_hi, mode="same")
+        gate = np.where(t_s < 0.115, 1.0, np.exp(-(t_s - 0.115) * 65.0))
+        body = np.sin(2.0 * np.pi * 188.0 * t_s) * np.exp(-t_s * 28.0)
+        snare = (bp * 1.15 * gate + body * 0.42) * 0.18
+        for beat in (1, 3):
+            add_sfx(music, bar_t0 + beat * beat_s, snare, gain=1.0, pan=0.0)
+
+        # Subtle offbeat hi-hat ticks
+        hh_len = int(round(0.032 * sr))
+        t_h = np.arange(hh_len, dtype=np.float32) / sr
+        hn = rng.standard_normal(hh_len).astype(np.float32)
+        hp = hn - np.convolve(hn, np.ones(4, dtype=np.float32) / 4.0, mode="same")
+        hh = hp * np.exp(-t_h * 110.0) * 0.055
+        for st in (2, 6, 10, 14):
+            add_sfx(music, bar_t0 + st * step_s, hh, gain=1.0, pan=0.28)
+
+    # Gentle fade in (0.6s) and fade out (2.2s) on music bed
+    fade_in = min(n_samples, int(0.6 * sr))
+    music[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)[:, None]
+    fade_out = min(n_samples, int(2.2 * sr))
+    music[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)[:, None]
+
+    # RMS-normalize music bed to ~-20 dBFS so voiceover stays crisp on top
+    rms = float(np.sqrt(np.mean(music * music) + 1e-12))
+    target_rms = 10.0 ** (-20.5 / 20.0)
+    music *= target_rms / rms
+
+    # 2. Subtle retro terminal SFX tied to scene boundaries
+    def beep(hz: float, dur_s: float, decay: float = 10.0, sq: float = 0.0) -> np.ndarray:
+        t = np.arange(int(round(dur_s * sr)), dtype=np.float32) / sr
+        w = np.sin(2.0 * np.pi * hz * t)
+        if sq > 0.0:
+            w = (1.0 - sq) * w + sq * np.tanh(3.0 * w)
+        return w * np.minimum(1.0, t / 0.004) * np.exp(-t * decay)
+
+    def key_click() -> np.ndarray:
+        n = int(round(0.011 * sr))
+        t = np.arange(n, dtype=np.float32) / sr
+        x = rng.standard_normal(n).astype(np.float32) * np.exp(-t * 420.0)
+        return x * 0.55 + 0.35 * np.sin(2.0 * np.pi * 1650.0 * t) * np.exp(-t * 500.0)
+
+    def add_typing(t0: float, t1: float, step: float = 0.095, gain: float = 0.085) -> None:
+        t = t0
+        while t < t1:
+            add_sfx(sfx, t, key_click(), gain=gain, pan=float(rng.uniform(-0.25, 0.25)))
+            t += step + float(rng.uniform(-0.018, 0.028))
+
+    s1, s2, s3, s4, s5, s6 = scene_starts
+    # Scene 1: BIOS power-on chime + brisk dial-up typing
+    add_sfx(sfx, 0.06, beep(880.0, 0.14, 14.0, sq=0.25), gain=0.14)
+    add_sfx(sfx, 0.20, beep(1320.0, 0.22, 10.0, sq=0.20), gain=0.12)
+    add_typing(0.55, min(s2 - 0.6, 3.2), step=0.095, gain=0.065)
+
+    # Scene 2: Hyper-search typing + red -h alarm + green shield chime
+    s2_dur = s3 - s2
+    add_sfx(sfx, s2, beep(660.0, 0.12, 16.0, sq=0.2), gain=0.11)
+    add_typing(s2 + 0.3, s2 + min(2.4, s2_dur * 0.30), step=0.10, gain=0.055)
+    alarm_t = s2 + s2_dur * 0.36
+    add_sfx(sfx, alarm_t, beep(590.0, 0.11, 8.0, sq=0.45), gain=0.11)
+    add_sfx(sfx, alarm_t + 0.15, beep(470.0, 0.13, 8.0, sq=0.45), gain=0.11)
+    shield_t = s2 + s2_dur * 0.56
+    for i, hz in enumerate((523.25, 783.99, 1046.50)):
+        add_sfx(sfx, shield_t + i * 0.065, beep(hz, 0.24, 9.0, sq=0.12), gain=0.10, pan=-0.15 + i * 0.15)
+
+    # Scene 3: Laser zap when bag log clears noise
+    zap_t = s3 + (s4 - s3) * 0.44
+    z_len = int(round(0.28 * sr))
+    tz = np.arange(z_len, dtype=np.float32) / sr
+    zf = 1800.0 * np.exp(-tz * 9.5) + 120.0
+    zap = np.sin(2.0 * np.pi * np.cumsum(zf) / sr) * np.exp(-tz * 8.5)
+    add_sfx(sfx, zap_t, zap, gain=0.13)
+
+    # Scene 4: NORAD radar sonar pings + metallic padlock clunk
+    rt = s4 + 0.15
+    while rt < s5 - 0.5:
+        add_sfx(sfx, rt, beep(1318.5, 0.42, 7.5), gain=0.095, pan=-0.35)
+        rt += 2.6
+    lock_t = s4 + (s5 - s4) * 0.35
+    add_sfx(sfx, lock_t, beep(240.0, 0.07, 30.0, sq=0.4), gain=0.14, pan=0.35)
+    add_sfx(sfx, lock_t + 0.04, beep(118.0, 0.12, 22.0), gain=0.18, pan=0.35)
+
+    # Scene 5: Ascending arcade blips as companion cartridges power up
+    s5_dur = s6 - s5
+    pent = [293.66, 349.23, 392.00, 440.00, 523.25, 587.33, 698.46, 783.99, 880.00]
+    for ci, hz in enumerate(pent):
+        ct = s5 + (ci / 10.5) * s5_dur
+        add_sfx(sfx, ct, beep(hz, 0.11, 18.0, sq=0.18), gain=0.085, pan=-0.4 + ci * 0.1)
+
+    # Scene 6: Outro typing + warm D-minor signoff chord
+    add_typing(s6 + 0.25, min(total_dur - 1.8, s6 + 3.4), step=0.09, gain=0.06)
+    chord_t = max(s6 + 1.0, total_dur - 2.6)
+    for ci, hz in enumerate((146.83, 220.00, 293.66, 440.00)):
+        add_sfx(sfx, chord_t, beep(hz, 2.2, 1.5, sq=0.08), gain=0.065, pan=-0.3 + ci * 0.2)
+
+    return np.clip(music + sfx, -0.95, 0.95)
+
+
+def two_pass_loudnorm(in_wav: Path, out_wav: Path, target_i: float = -14.0, target_tp: float = -2.0, target_lra: float = 7.0) -> None:
+    """Measure true loudness (pass 1) then apply exact linear loudnorm + TP limiter (pass 2)."""
+    p1 = subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "info", "-i", str(in_wav),
+            "-af", f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
+            "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    m = re.search(r"\{\s*\"input_i\".*?\}", p1.stderr, re.S)
+    if not m:
+        raise RuntimeError(f"Could not parse loudnorm pass-1 JSON:\n{p1.stderr[-600:]}")
+    stats = json.loads(m.group(0))
+    af = (
+        f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}"
+        f":measured_I={stats['input_i']}"
+        f":measured_TP={stats['input_tp']}"
+        f":measured_LRA={stats['input_lra']}"
+        f":measured_thresh={stats['input_thresh']}"
+        f":offset={stats['target_offset']}"
+        f":linear=true,"
+        f"alimiter=limit={target_tp:.1f}dB:level=disabled"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(in_wav),
+            "-af", af, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav),
+        ],
+        check=True,
+    )
+
+
+def synth_voiceover(vo_wav: Path, srt_path: Path) -> tuple[float, list[tuple[float, float, str]]]:
+    """Synthesize ~58-62s humanized Kokoro narration + procedural 80s synthwave + SFX."""
+    # Pairs of (tts_text, subtitle_text) so speech pronounces cleanly and SRT stays exact.
     lines = [
         (
-            "Your AI agent burns thirty-two thousand tokens finding folders, loading tool schemas, reading whole scripts, and parsing messy logs.",
-            "Your AI agent burns 32,106 tokens finding folders, loading tool schemas, reading whole scripts, and parsing messy logs.",
+            "Boot up an agent, and it burns thirty-two thousand eighty-five tokens hunting folders, dumping schemas, and scrolling logs before line one.",
+            "Boot up an agent, and it burns 32,085 tokens hunting folders, dumping schemas, and scrolling logs before line one.",
         ),
         (
-            "Find, tool, and context run SQLite F T S 5 in one point zero seven milliseconds, stamp danger flags, and leave one fifty-one tokens.",
-            "bag find, tool, and ctx run SQLite FTS5 in 1.07 ms, stamp danger flags, and leave 151 tokens.",
+            "Two small JSON caches and S Q L light F T S 5 drop that to sixty-eight tokens in one point three seven milliseconds, and stop risky dash h scripts before they fire.",
+            "Two small JSON caches and SQLite FTS5 drop that to 68 tokens in 1.37 ms, and stop risky -h scripts before they fire.",
         ),
         (
-            "Map, slice, diff, log, and JSON trim bloat fast. Eighty-nine percent off slices, ninety-eight point nine off diffs, ninety-nine point four off logs.",
-            "bag map, slice, diff, log, and json trim bloat fast: 89.4% off slices, 98.9% off diffs, 99.4% off logs.",
+            "Slice pulls one function instead of the whole file. Diff strips lockfiles, and log zaps noisy builds down to the real error.",
+            "Slice pulls one function instead of the whole file. Diff strips lockfiles, and log zaps noisy builds down to the real error.",
         ),
         (
-            "Guard locks GPU and CPU jobs with flock. Fleet picks quiet boxes. Scrub, hooks, doctor, ports, and media catch leaks and bad video encodes.",
-            "bag guard locks GPU and CPU jobs with flock. fleet picks quiet boxes. scrub, hooks, doctor, ports, and media catch leaks and bad video encodes.",
+            "Fleet scans every box on the network and picks the quietest one. Guard locks G P U jobs with flock, while scrub and media flag leaks or bad encodes.",
+            "Fleet scans every box on the network and picks the quietest one. Guard locks GPU jobs with flock, while scrub and media flag leaks or bad encodes.",
         ),
         (
-            "Drop the snippet and skill into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. One rule keeps sessions lean.",
-            "Drop AGENTS_SNIPPET.md and the agent skill into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. One rule keeps sessions lean.",
+            "Drops into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. Snap in ast grep, diff tee, s c c, f d, y q, s d, biome, repo mix, plus serena.",
+            "Drops into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. Snap in ast-grep, difft, scc, fd, yq, sd, biome, repomix, plus serena.",
         ),
         (
-            "Zero pip installs, Python three-nine stdlib, M I T licensed. Run install dash dash systemd for the four-fifteen timer, then bag bench.",
-            "Zero pip installs, Python 3.9+ stdlib, MIT licensed. Run ./install.sh --systemd for the 4:15 AM timer, then bag bench.",
+            "Zero pip installs, M I T licensed. Clone it, run dot slash install dot s h, then fire up bag bench in thirty seconds.",
+            "Zero pip installs, MIT licensed. Clone it, run ./install.sh, then fire up bag bench in 30 seconds.",
         ),
     ]
 
-    speed = 1.22
+    speed = 1.06
     tmp_dir = Path(tempfile.mkdtemp(prefix="bag_vo_"))
     cpu_env = dict(os.environ)
     cpu_env["CUDA_VISIBLE_DEVICES"] = ""
     cpu_env["HIP_VISIBLE_DEVICES"] = ""
     cpu_env["ROCR_VISIBLE_DEVICES"] = ""
 
-    # Try single-process Kokoro KPipeline on CPU first (loads model once).
     wav_paths = [tmp_dir / f"line_{i:02d}.wav" for i in range(len(lines))]
     tts_texts = [t for t, _ in lines]
     batch_script = f"""
@@ -379,27 +655,49 @@ for text, out_path in zip(texts, paths):
         if r.returncode == 0 and all(p.exists() and p.stat().st_size > 1000 for p in wav_paths):
             rendered_ok = True
             break
-
     if not rendered_ok:
         kokoro_bin = shutil.which("kokoro") or str(Path.home() / ".local/bin/kokoro")
         for (tts_text, _), raw_wav in zip(lines, wav_paths):
-            cmd = [kokoro_bin, "-m", "am_michael", "-s", str(speed), "-t", tts_text, "-o", str(raw_wav)]
-            subprocess.run(cmd, env=cpu_env, check=True)
+            subprocess.run([kokoro_bin, "-m", "am_michael", "-s", str(speed), "-t", tts_text, "-o", str(raw_wav)], env=cpu_env, check=True)
 
-    chunks: list[tuple[float, float, Path, str]] = []
-    cur_t = 0.40
-    gap = 0.30
+    chunks_meta: list[tuple[float, float, str]] = []
+    vo_track_path = tmp_dir / "vo_raw.wav"
+    cur_t = 0.35
+    gap = 0.24
+    raw_segs: list[tuple[float, np.ndarray]] = []
     for raw_wav, (_tts_text, sub_text) in zip(wav_paths, lines):
-        dur = float(
-            subprocess.check_output(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", str(raw_wav)],
-                text=True,
-            ).strip()
-        )
-        chunks.append((cur_t, cur_t + dur, raw_wav, sub_text))
+        data, sr_in = sf.read(str(raw_wav), dtype="float32")
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        # Upsample 24k -> 48k cleanly via linear interp (exact 2x ratio)
+        if sr_in != 48000:
+            x_old = np.linspace(0.0, 1.0, len(data), endpoint=False)
+            n_new = int(round(len(data) * (48000.0 / sr_in)))
+            x_new = np.linspace(0.0, 1.0, n_new, endpoint=False)
+            data = np.interp(x_new, x_old, data).astype(np.float32)
+        dur = len(data) / 48000.0
+        chunks_meta.append((cur_t, cur_t + dur, sub_text))
+        raw_segs.append((cur_t, data))
         cur_t += dur + gap
 
-    total_dur = max(55.0, cur_t + 1.6)
+    total_dur = max(55.0, cur_t + 1.3)
+    n_total = int(round(total_dur * 48000))
+    vo_bus = np.zeros((n_total, 2), dtype=np.float32)
+    for st_t, seg in raw_segs:
+        add_sfx(vo_bus, st_t, seg, gain=1.0, pan=0.0)
+
+    # High-pass gently at 75 Hz via FFmpeg for crisp vocal clarity
+    sf.write(str(vo_track_path), vo_bus, 48000, subtype="FLOAT")
+    vo_hp_path = tmp_dir / "vo_hp.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(vo_track_path), "-af", "highpass=f=75,volume=2.0dB", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", str(vo_hp_path)],
+        check=True,
+    )
+    vo_clean, _ = sf.read(str(vo_hp_path), dtype="float32")
+    if len(vo_clean) < n_total:
+        vo_clean = np.pad(vo_clean, ((0, n_total - len(vo_clean)), (0, 0)))
+    else:
+        vo_clean = vo_clean[:n_total]
 
     # Write SRT subtitles
     def fmt_ts(s: float) -> str:
@@ -411,78 +709,107 @@ for text, out_path in zip(texts, paths):
         m, sec = divmod(rem, 60)
         return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
 
-    srt_lines = []
-    for i, (st, en, _, text) in enumerate(chunks, 1):
-        srt_lines.append(f"{i}\n{fmt_ts(st)} --> {fmt_ts(en)}\n{text}\n")
+    srt_lines = [f"{i}\n{fmt_ts(st)} --> {fmt_ts(en)}\n{text}\n" for i, (st, en, text) in enumerate(chunks_meta, 1)]
     srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
 
-    # Mix voiceover + subtle dark cinematic hum + impacts + pink room tone
-    # Audio loudness: loudnorm=I=-14.0:TP=-2.0:LRA=7,alimiter=limit=-2.0dB:level=disabled
-    argv = ["ffmpeg", "-y", "-v", "error"]
-    graph = []
-    vo_labels = []
-    for i, (st, _, wav, _) in enumerate(chunks):
-        argv += ["-i", str(wav)]
-        ms = int(round(st * 1000))
-        graph.append(
-            f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"highpass=f=80,adelay={ms}:all=1[v{i}]"
-        )
-        vo_labels.append(f"[v{i}]")
+    # Synthesize 1980s analog synthwave + retro terminal SFX
+    print("[AUDIO] Synthesizing 112 BPM D-minor analog synthwave + retro terminal SFX...")
+    scene_starts = [c[0] for c in chunks_meta]
+    bed_sfx = synth_80s_synthwave_and_sfx(total_dur, scene_starts)
+    # Mild ducking of music bed while voice speaks (keeps speech crystal clear)
+    vo_env = np.sqrt(np.convolve(np.mean(vo_clean * vo_clean, axis=1), np.ones(4800, dtype=np.float32) / 4800.0, mode="same"))
+    duck = np.clip(1.0 - 2.6 * vo_env, 0.52, 1.0)[:, None]
+    mixed = np.clip(vo_clean + bed_sfx * duck, -0.98, 0.98)
 
-    idx = len(chunks)
-    extra_labels = []
-    if SFX_DIR is not None:
-        bed_path = SFX_DIR / "mixkit/cinematic/mixkit-1177-deep-cinematic-wind-hum.wav"
-        hit_path = SFX_DIR / "mixkit/cinematic/mixkit-1286-cinematic-impact-thunder.wav"
-        glitch_path = SFX_DIR / "mixkit/cinematic/mixkit-1022-cinematic-sci-fi-glitch.wav"
+    pre_master = tmp_dir / "pre_master.wav"
+    sf.write(str(pre_master), mixed, 48000, subtype="FLOAT")
 
-        if bed_path.exists():
-            argv += ["-stream_loop", "-1", "-i", str(bed_path)]
-            graph.append(
-                f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=0:{total_dur:.2f},afade=t=in:st=0:d=1.2,afade=t=out:st={total_dur - 2.0:.2f}:d=2.0,volume=-18dB[bed]"
-            )
-            extra_labels.append("[bed]")
-            idx += 1
-        if hit_path.exists():
-            for h_t in (chunks[1][0], chunks[5][0]):
-                argv += ["-i", str(hit_path)]
-                ms = int(round(max(0.0, h_t - 0.15) * 1000))
-                graph.append(
-                    f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                    f"atrim=0:2.5,afade=t=out:st=1.6:d=0.9,volume=-15dB,adelay={ms}:all=1[h{idx}]"
-                )
-                extra_labels.append(f"[h{idx}]")
-                idx += 1
-        if glitch_path.exists():
-            argv += ["-i", str(glitch_path)]
-            ms = int(round(chunks[2][0] * 1000))
-            graph.append(
-                f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"atrim=0:1.6,afade=t=out:st=0.9:d=0.7,volume=-17dB,adelay={ms}:all=1[g{idx}]"
-            )
-            extra_labels.append(f"[g{idx}]")
-            idx += 1
-
-    graph.append(
-        f"anoisesrc=color=pink:sample_rate=48000:duration={total_dur:.2f},"
-        f"highpass=f=40,lowpass=f=420,volume=-46dB,aformat=sample_fmts=fltp:channel_layouts=stereo[rtone]"
-    )
-    extra_labels.append("[rtone]")
-
-    graph.append(f"{''.join(vo_labels)}amix=inputs={len(vo_labels)}:normalize=0:dropout_transition=0,volume=2.0dB[vo]")
-    all_mix = ["[vo]"] + extra_labels
-    graph.append(
-        f"{''.join(all_mix)}amix=inputs={len(all_mix)}:normalize=0:dropout_transition=0,"
-        f"atrim=0:{total_dur:.2f},"
-        f"loudnorm=I=-14.0:TP=-2.0:LRA=7,"
-        f"alimiter=limit=-2.0dB:level=disabled[out]"
-    )
-    argv += ["-filter_complex", ";".join(graph), "-map", "[out]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(vo_wav)]
-    subprocess.run(argv, check=True)
+    print("[AUDIO] Running two-pass loudnorm (-14.0 LUFS / -2.0 dBTP)...")
+    two_pass_loudnorm(pre_master, vo_wav, target_i=-14.0, target_tp=-2.0, target_lra=7.0)
     shutil.rmtree(tmp_dir, ignore_errors=True)
-    return total_dur, chunks
+    return total_dur, chunks_meta
+
+
+def make_crt_base(w: int, h: int) -> np.ndarray:
+    """Precompute deep obsidian #040a07 CRT canvas with subtle radial vignette."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx - w * 0.5) / (w * 0.5)
+    ny = (yy - h * 0.5) / (h * 0.5)
+    r2 = nx * nx + ny * ny
+    vig = np.clip(1.0 - 0.34 * (r2 ** 1.45), 0.42, 1.0)
+    # Subtle phosphor horizon band glow
+    hor = np.exp(-((yy - 620.0) / 170.0) ** 2) * 0.9
+    arr = np.zeros((h, w, 3), dtype=np.float32)
+    arr[:, :, 0] = CRT_BG[0] + hor * 4.0
+    arr[:, :, 1] = CRT_BG[1] + hor * 18.0
+    arr[:, :, 2] = CRT_BG[2] + hor * 15.0
+    arr *= vig[:, :, None]
+    return np.clip(arr, 0, 255).astype(np.uint8)
+
+
+def draw_tron_grid(d: ImageDraw.ImageDraw, w: int, h: int, t: float) -> None:
+    """Animated perspective neon-green/cyan TRON horizon grid along the lower floor plane."""
+    hy = 620
+    cx = w // 2
+    # Horizon line
+    d.line([(0, hy), (w, hy)], fill=(20, 128, 102, 160), width=2)
+    # Radial perspective rays
+    for k in range(-12, 13):
+        bx = cx + int(k * 165)
+        col = (18, 118, 138, 108) if k % 2 == 0 else (18, 116, 72, 92)
+        d.line([(cx + int(k * 12), hy), (bx, h)], fill=col, width=1)
+    # Scrolling horizontal depth lines (perspective spacing z -> 1/z)
+    phase = (t * 0.65) % 1.0
+    for i in range(12):
+        z = (i + (1.0 - phase)) / 12.0
+        y = hy + int((h - hy) * (z ** 2.35))
+        alpha = int(42 + 95 * z)
+        d.line([(0, y), (w, y)], fill=(22, 152, 104, alpha), width=1 if z < 0.7 else 2)
+
+
+def draw_crt_window(
+    d: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    title: str,
+    accent=CRT_GREEN,
+    fill=(6, 17, 12, 224),
+    f_title=None,
+) -> None:
+    x0, y0, x1, y1 = box
+    rrect(d, [x0, y0, x1, y1], 14, fill, outline=accent, width=3)
+    d.rounded_rectangle([x0, y0, x1, y0 + 48], radius=14, fill=(10, 29, 20, 240))
+    d.rectangle([x0 + 2, y0 + 32, x1 - 2, y0 + 48], fill=(10, 29, 20, 240))
+    d.line([(x0 + 2, y0 + 48), (x1 - 2, y0 + 48)], fill=accent, width=2)
+    for ci, col in enumerate((CRT_RED, CRT_AMBER, CRT_GREEN)):
+        d.ellipse([x0 + 22 + ci * 24, y0 + 16, x0 + 36 + ci * 24, y0 + 30], fill=col)
+    if f_title is not None:
+        d.text((x0 + 108, y0 + 13), title, font=f_title, fill=accent)
+
+
+def draw_block_cursor(d: ImageDraw.ImageDraw, x: int, y: int, h: int, color, t: float) -> None:
+    if int(t * 2.8) % 2 == 0:
+        d.rectangle([x, y, x + max(12, h // 2), y + h], fill=color)
+
+
+def composite_crt(base_arr: np.ndarray, overlay_rgba: Image.Image, fade: float = 1.0) -> bytes:
+    """Apply subtle phosphor bloom + gentle scanlines + optional fade-to-black."""
+    # Downscaled blur bloom for authentic glowing phosphor CRT look (fast on CPU)
+    small = overlay_rgba.resize((480, 270), Image.Resampling.BILINEAR)
+    bloom_small = small.filter(ImageFilter.GaussianBlur(radius=3.0))
+    bloom = np.asarray(bloom_small.resize((1920, 1080), Image.Resampling.BILINEAR), dtype=np.float32)
+    ov = np.asarray(overlay_rgba, dtype=np.float32)
+
+    out = base_arr.astype(np.float32)
+    oa = ov[:, :, 3:4] * (1.0 / 255.0)
+    out = out * (1.0 - oa) + ov[:, :, :3] * oa
+    # Additive phosphor halo scaled subtly so text stays razor-sharp
+    ba = bloom[:, :, 3:4] * (0.28 / 255.0)
+    out += bloom[:, :, :3] * ba
+    # Gentle horizontal CRT scanlines (keeps x264 bitrate lean & clean!)
+    out[1::2] *= 0.905
+    if fade < 1.0:
+        out *= fade
+    return np.clip(out, 0, 255).astype(np.uint8).tobytes()
 
 
 def build_launch_video() -> Path:
@@ -491,34 +818,35 @@ def build_launch_video() -> Path:
     srt_path = MEDIA / "capn_jules_bag_of_tricks_launch.srt"
     out_mp4 = MEDIA / "capn_jules_bag_of_tricks_launch_1080p.mp4"
 
-    print("[VIDEO] Synthesizing Kokoro voiceover (CPU) + SFX mix (-14.0 LUFS / -2.0 dBTP)...")
+    print("[VIDEO] Synthesizing Kokoro voiceover (speed=1.06, CPU) + 80s synthwave...")
     total_dur, chunks = synth_voiceover(vo_wav, srt_path)
     n_frames = int(round(total_dur * FPS))
     print(f"[VIDEO] Master audio ready: {total_dur:.2f}s ({n_frames} frames)")
-    for i, (st, en, _, txt) in enumerate(chunks, 1):
-        print(f"  VO {i}: {st:5.2f}s -> {en:5.2f}s ({en - st:4.2f}s) | {txt[:64]}...")
+    for i, (st, en, txt) in enumerate(chunks, 1):
+        print(f"  VO {i}: {st:5.2f}s -> {en:5.2f}s ({en - st:4.2f}s) | {txt[:66]}")
 
-    # Scene cuts anchored directly to spoken VO chunks
     s1_end = chunks[1][0]
     s2_end = chunks[2][0]
     s3_end = chunks[3][0]
     s4_end = chunks[4][0]
     s5_end = chunks[5][0]
 
-    base_bg = make_bg(W, H)
-    f_tag = font(FONT_MONO, 24)
-    f_h1 = font(FONT_BOLD, 80)
-    f_h2 = font(FONT_BOLD, 54)
-    f_h3 = font(FONT_BOLD, 34)
-    f_num = font(FONT_BOLD, 128)
-    f_term = font(FONT_MONO, 25)
-    f_term_sm = font(FONT_MONO_REG, 21)
-    f_sub = font(FONT_REG, 30)
-    f_pill = font(FONT_MONO, 22)
-    f_card_cmd = font(FONT_MONO, 26)
-    f_card_desc = font(FONT_REG, 20)
+    base_arr = make_crt_base(W, H)
 
-    # Anti-Stutter spec: H.264 High@L4.1, CRF 19, maxrate 16M, bufsize 32M, GOP 60 / min 30, BT.709, yuv420p
+    f_bar = font(FONT_MONO, 19)
+    f_tag = font(FONT_MONO, 22)
+    f_h1 = font(FONT_BOLD, 66)
+    f_h2 = font(FONT_BOLD, 44)
+    f_h3 = font(FONT_BOLD, 30)
+    f_odo = font(FONT_MONO, 104)
+    f_term = font(FONT_MONO, 24)
+    f_term_lg = font(FONT_MONO, 30)
+    f_term_sm = font(FONT_MONO_REG, 20)
+    f_skull = font(FONT_MONO, 24)
+    f_cart = font(FONT_MONO, 32)
+    f_cart_sub = font(FONT_MONO_REG, 19)
+    f_agent = font(FONT_BOLD, 28)
+
     ff_cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
@@ -526,8 +854,8 @@ def build_launch_video() -> Path:
         "-i", str(vo_wav),
         "-i", str(srt_path),
         "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "19",
-        "-maxrate", "16M", "-bufsize", "32M",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "21",
+        "-maxrate", "12M", "-bufsize", "24M",
         "-profile:v", "high", "-level:v", "4.1",
         "-g", "60", "-keyint_min", "30",
         "-pix_fmt", "yuv420p",
@@ -540,309 +868,446 @@ def build_launch_video() -> Path:
     ]
     proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE)
 
-    def draw_centered(d: ImageDraw.ImageDraw, text: str, y: int, fnt, fill):
+    # Precomputed static node coordinates for WarGames radar (no overlapping labels)
+    radar_nodes = [
+        ("TV", 0.58, -0.95, 72, CRT_AMBER, False),
+        ("OFFICE", 0.42, 0.25, 28, CRT_CYAN, False),
+        ("DELL", 0.72, 1.35, 41, CRT_CYAN, False),
+        ("ASUS", 0.50, 2.35, 11, CRT_GREEN, True),
+        ("BOTPC", 0.76, -2.55, 34, CRT_CYAN, False),
+        ("LAPTOP", 0.64, -1.78, 55, CRT_AMBER, False),
+    ]
+
+    companions = [
+        ("ast-grep", "AST SEARCH", CRT_GREEN),
+        ("difft", "CODE DIFF", CRT_CYAN),
+        ("scc", "LOC STATS", CRT_AMBER),
+        ("fd", "FAST FIND", CRT_GREEN),
+        ("yq", "YAML / JSON", CRT_CYAN),
+        ("sd", "REPLACE", CRT_AMBER),
+        ("biome", "JS / TS LINT", CRT_GREEN),
+        ("repomix", "REPO PACK", CRT_CYAN),
+        ("serena", "LSP / MCP", CRT_AMBER),
+    ]
+    agents = ["Claude Code", "Antigravity", "Cursor", "Codex", "Grok", "Hermes"]
+
+    def draw_centered_ov(d: ImageDraw.ImageDraw, text: str, y: int, fnt, fill):
         bb = d.textbbox((0, 0), text, font=fnt)
         tw = bb[2] - bb[0]
         d.text(((W - tw) // 2, y), text, font=fnt, fill=fill)
 
-    def draw_terminal(
-        d: ImageDraw.ImageDraw,
-        title: str,
-        lines: list[tuple[str, tuple[int, int, int]]],
-        box: tuple[int, int, int, int] = (140, 224, W - 140, H - 156),
-        accent=CYAN,
-        progress: float = 1.0,
-        fnt_line=None,
-        line_step: int = 46,
-    ):
-        x0, y0, x1, y1 = box
-        fnt_l = fnt_line or f_term
-        rrect(d, [x0, y0, x1, y1], 18, (12, 16, 24), outline=accent, width=3)
-        rrect(d, [x0, y0, x1, y0 + 52], 18, (22, 29, 42))
-        for ci, col in enumerate([(235, 87, 87), (242, 201, 76), (86, 204, 142)]):
-            d.ellipse([x0 + 26 + ci * 26, y0 + 18, x0 + 42 + ci * 26, y0 + 34], fill=col)
-        d.text((x0 + 122, y0 + 14), title, font=f_term_sm, fill=MUTED)
-        max_chars = int(sum(len(ln[0]) for ln in lines) * progress)
-        used = 0
-        y = y0 + 78
-        for txt, col in lines:
-            if used >= max_chars:
-                break
-            rem = max_chars - used
-            d.text((x0 + 34, y), txt[:rem], font=fnt_l, fill=col)
-            used += len(txt)
-            y += line_step
+    def draw_top_bar(d: ImageDraw.ImageDraw, sec_label: str, t: float) -> None:
+        d.rectangle([0, 0, W, 52], fill=(6, 18, 12, 235))
+        d.line([(0, 52), (W, 52)], fill=CRT_GREEN_DIM, width=2)
+        d.text((34, 14), "BAG-OS v2.1 // PIRATE MAINFRAME", font=f_bar, fill=CRT_GREEN)
+        draw_centered_ov(d, sec_label, 14, f_bar, CRT_CYAN)
+        tc = f"FTS5 OK  |  TC 00:{t:05.2f}"
+        bb = d.textbbox((0, 0), tc, font=f_bar)
+        d.text((W - (bb[2] - bb[0]) - 34, 14), tc, font=f_bar, fill=CRT_AMBER)
 
     for fi in range(n_frames):
         t = fi / FPS
-        frame = base_bg.copy()
-        d = ImageDraw.Draw(frame)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
 
-        # Bottom progress bar
-        d.rectangle([0, H - 8, int(W * (t / total_dur)), H], fill=GOLD)
+        draw_tron_grid(d, W, H, t)
 
         if t < s1_end:
-            # SCENE 1: HOOK — Rotating gold compass + 32,106 tokens burned
-            p = ease_out_cubic(t / 1.2)
-            cx, cy = W // 2, 276
-            ang = t * 0.7
-            for r in (122, 90, 58):
-                d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=GOLD_SOFT if r != 90 else CYAN, width=2)
-            for k in range(8):
-                a = ang + k * math.pi / 4
-                r1 = 38 if k % 2 else 20
-                r2 = 140 if k % 2 == 0 else 102
-                d.line(
-                    [(cx + r1 * math.cos(a), cy + r1 * math.sin(a)), (cx + r2 * math.cos(a), cy + r2 * math.sin(a))],
-                    fill=GOLD if k % 2 == 0 else CYAN,
-                    width=3,
+            # SCENE 1: BIOS / DIAL-UP BOOT & TOKEN BURN
+            lt = t / max(0.1, s1_end)
+            draw_top_bar(d, "SEC 01: BIOS BOOT & TOKEN BURN", t)
+            draw_crt_window(d, (110, 84, 1810, 996), "BAG-OS v2.1 // PIRATE MAINFRAME // 2400 BAUD DIAL-UP", CRT_GREEN, f_title=f_tag)
+
+            # Left: ASCII Jolly Roger pirate skull banner
+            rrect(d, [148, 166, 704, 676], 12, (4, 14, 10, 230), outline=CRT_GREEN_MID, width=2)
+            for si, sln in enumerate(SKULL_ASCII):
+                d.text((196, 206 + si * 34), sln, font=f_skull, fill=CRT_GREEN)
+            draw_centered_in(d, "CAP'N JULES MAINFRAME", 148, 704, 548, font(FONT_BOLD, 28), CRT_CYAN)
+            draw_centered_in(d, "ZERO PIP DEPS  |  STDLIB", 148, 704, 594, f_term_sm, CRT_AMBER)
+
+            # Right: naive agent meltdown log
+            meltdown = [
+                ("ATDT 555-BAG-V21 ... CONNECT 2400", CRT_CYAN),
+                ("LOAD \"BLIND_AGENT.BAS\",8,1", CRT_GREEN),
+                ("", CRT_WHITE),
+                ("> find / -name '*.py' -o -name 'Cargo.toml'", CRT_AMBER),
+                ("[SCANNING 100 REPOS ............ 13,642 TOK]", CRT_WHITE),
+                ("> cat ~/.mcp/schemas/*.json", CRT_AMBER),
+                ("[DUMPING 150 MCP SCHEMAS ....... +18,443 TOK]", CRT_RED),
+                ("> tail -n 2000 build.log", CRT_AMBER),
+                ("[SCROLLING ANSI STATIC ......... +7,845 TOK]", CRT_RED),
+                ("READY? NO. ZERO CODE WRITTEN YET.", CRT_RED),
+            ]
+            max_chars = int(sum(len(txt) for txt, _ in meltdown) * min(1.0, lt * 1.9))
+            used = 0
+            lx, ly = 746, 178
+            last_x, last_y = lx, ly
+            for txt, col in meltdown:
+                if used >= max_chars:
+                    break
+                show = txt[: max_chars - used]
+                d.text((lx, ly), show, font=f_term, fill=col)
+                last_x = lx + d.textbbox((0, 0), show, font=f_term)[2] + 6
+                last_y = ly
+                used += len(txt)
+                ly += 48
+            draw_block_cursor(d, last_x, last_y + 2, 24, CRT_GREEN, t)
+
+            # Bottom flashing red CRT alert banner
+            if lt > 0.24:
+                pulse = 0.55 + 0.45 * math.sin(t * 14.0)
+                border_c = (255, int(48 + 46 * pulse), int(62 + 40 * pulse), 255)
+                fill_c = (int(48 + 18 * pulse), 10, 14, 240)
+                rrect(d, [148, 720, 1772, 944], 14, fill_c, outline=border_c, width=4)
+                draw_centered_in(d, "!! WARNING: 32,085 TOKENS BURNED BEFORE LINE 1 !!", 148, 1772, 766, font(FONT_BOLD, 44), CRT_RED)
+                draw_centered_in(
+                    d,
+                    "13,642 manifest tokens  +  18,443 tool schema tokens  |  NO INDEX  |  NO CACHE",
+                    148,
+                    1772,
+                    848,
+                    f_term,
+                    CRT_WHITE,
                 )
-            y_off = int((1.0 - p) * 40)
-            draw_centered(d, "32,106 TOKENS BURNED", 458 + y_off, f_h1, RED)
-            draw_centered(d, "JUST TO FIND YOUR FILES AND TOOLS.", 562 + y_off, f_h2, WHITE)
-
-            # 4 waste pills
-            waste = ["find / ls sweeps", "150 tool schemas", "whole scripts", "messy logs"]
-            pw = 300
-            pgap = 24
-            wx0 = (W - (pw * 4 + pgap * 3)) // 2
-            for wi, lbl in enumerate(waste):
-                wx = wx0 + wi * (pw + pgap)
-                rrect(d, [wx, 676 + y_off, wx + pw, 736 + y_off], 12, (28, 20, 26), outline=RED, width=2)
-                draw_centered_in(d, lbl, wx, wx + pw, 692 + y_off, f_pill, WHITE)
-
-            draw_centered(d, "Cap'n Jules' Bag of Tricks  //  v2.1 Zero-Dependency Agent Toolkit", 796, f_tag, GOLD)
 
         elif t < s2_end:
-            # SCENE 2: PILLAR 1 — DISCOVERY (bag find, bag tool, bag ctx)
+            # SCENE 2: SQLite FTS5 HYPER-SEARCH + -h ALARM
             lt = (t - s1_end) / max(0.1, s2_end - s1_end)
-            d.text((140, 74), "PILLAR 1  //  DISCOVERY: bag find  •  bag tool  •  bag ctx", font=f_tag, fill=CYAN)
-            d.text((140, 114), "32,106 -> 151 Tokens (99.5% Saved, 1.07 ms FTS5)", font=f_h2, fill=WHITE)
+            draw_top_bar(d, "SEC 02: FTS5 HYPER-SEARCH & -h SHIELD", t)
 
-            p1_lines = [
-                ("$ bag find project alpha", GOLD),
-                ("[build-box:project] demo-app -> /srv/projects/demo-app  (1.07 ms)", GREEN),
-                ("  SQLite FTS5 BM25 + mtime cache (0 rescans, 0.19s over SSH)", MUTED),
-                ("", WHITE),
-                ("$ bag tool --danger runs-on-h", GOLD),
-                ("[cli] deploy_live.py [runs-on-h] [paid-api] [live-write]", RED),
-                ("  Static AST + regex ONLY — NEVER executes -h on live scripts", CYAN),
-                ("", WHITE),
-                ("$ bag ctx .", GOLD),
-                ("branch=main | dirty=2 | tests: pytest -q | ~400-tok start pack", GREEN),
+            # Odometer strip
+            roll = ease_out_expo(min(1.0, lt / 0.44))
+            val = int(round(32085 - (32085 - 68) * roll))
+            odo_col = CRT_RED if val > 5000 else (CRT_AMBER if val > 500 else CRT_GREEN)
+            rrect(d, [110, 84, 1810, 326], 14, (6, 17, 12, 235), outline=odo_col, width=3)
+            d.text((156, 108), "DIGITAL TOKEN ODOMETER  //  ./bin/bag bench --projects 100 --tools 150", font=f_tag, fill=CRT_MUTED)
+            val_txt = f"{val:6,d}"
+            d.text((156, 152), val_txt, font=f_odo, fill=odo_col)
+            odo_end = 156 + d.textbbox((0, 0), val_txt, font=f_odo)[2]
+            d.text((max(620, odo_end + 36), 174), "TOKENS", font=f_h2, fill=CRT_WHITE)
+            pct = 99.8 * roll
+            d.text((920, 158), f"{pct:5.1f}% SAVED  //  1.37 ms", font=font(FONT_BOLD, 42), fill=CRT_GREEN)
+            d.text((920, 224), "32,085 -> 68 tokens  |  0.21% of original  |  100/100 mtime cached", font=f_term_sm, fill=CRT_CYAN)
+            # Shrinking bar inside odometer strip
+            rrect(d, [920, 266, 1756, 298], 6, (16, 28, 22, 255))
+            frac = max(0.012, val / 32085.0)
+            rrect(d, [920, 266, 920 + int((1756 - 920) * frac), 298], 6, odo_col)
+
+            # Main terminal
+            draw_crt_window(d, (110, 356, 1810, 748), "locations.json + tools.json + search.db (SQLite FTS5)", CRT_CYAN, f_title=f_tag)
+            p2_term = [
+                ("> bag find scene assembly", CRT_AMBER),
+                ("[MATCH] scene_assembly -> /srv/projects/scene_assembly  (1.37 ms)", CRT_GREEN),
+                ("  SQLite FTS5 BM25 + mtime cache (0 rescans, 0.19s warm SSH)", CRT_MUTED),
+                ("", CRT_WHITE),
+                ("> bag tool upscale", CRT_AMBER),
+                ("[CLI] upscale_video.py  [runs-on-h] [gpu-heavy]", CRT_RED),
+                ("  Static AST + regex scan only (never runs -h on live scripts)", CRT_CYAN),
             ]
-            draw_terminal(
-                d,
-                "Pillar 1 — locations.json + tools.json + search.db (FTS5)",
-                p1_lines,
-                box=(140, 204, W - 140, 822),
-                accent=CYAN,
-                progress=min(1.0, lt * 1.45),
-                fnt_line=font(FONT_MONO, 24),
-                line_step=49,
-            )
+            max_chars = int(sum(len(txt) for txt, _ in p2_term) * min(1.0, lt * 1.9))
+            used = 0
+            lx, ly = 154, 424
+            cx_end, cy_end = lx, ly
+            for txt, col in p2_term:
+                if used >= max_chars:
+                    break
+                show = txt[: max_chars - used]
+                d.text((lx, ly), show, font=f_term, fill=col)
+                cx_end = lx + d.textbbox((0, 0), show, font=f_term)[2] + 6
+                cy_end = ly
+                used += len(txt)
+                ly += 44
+            draw_block_cursor(d, cx_end, cy_end + 2, 24, CRT_CYAN, t)
 
-            # Danger flag badges
-            if lt > 0.35:
-                badges = [("[runs-on-h]", RED), ("[paid-api]", GOLD), ("[live-write]", RED), ("[desktop-control]", CYAN)]
-                total_bw = sum(len(lbl) * 15 + 38 for lbl, _ in badges) + 24 * (len(badges) - 1)
-                bx = (W - total_bw) // 2
-                for lbl, col in badges:
-                    bw = len(lbl) * 15 + 38
-                    rrect(d, [bx, 858, bx + bw, 916], 12, (24, 30, 44), outline=col, width=3)
-                    draw_centered_in(d, lbl, bx, bx + bw, 874, f_pill, col)
-                    bx += bw + 24
+            # Flashing red alert flipping to neon green shield
+            if lt < 0.56:
+                blink = 0.5 + 0.5 * math.sin(t * 18.0)
+                rrect(d, [110, 782, 1810, 976], 14, (int(56 + 22 * blink), 10, 14, 242), outline=CRT_RED, width=4)
+                draw_centered_in(d, "!! ACCESS DENIED: script.py -h RUNS LIVE !!", 110, 1810, 824, font(FONT_BOLD, 48), CRT_RED)
+                draw_centered_in(d, "Some shop scripts execute real writes if an agent blindly passes -h.", 110, 1810, 902, f_term, CRT_WHITE)
+            else:
+                rrect(d, [110, 782, 1810, 976], 14, (8, 42, 24, 242), outline=CRT_GREEN, width=4)
+                draw_centered_in(d, "[SHIELDED BY STATIC AST FLAG: runs-on-h]", 110, 1810, 824, font(FONT_BOLD, 48), CRT_GREEN)
+                draw_centered_in(d, "bag tool tags danger flags from AST + regex before any command runs.", 110, 1810, 902, f_term, CRT_WHITE)
 
         elif t < s3_end:
-            # SCENE 3: PILLAR 2 — CODE, DIFFS & LOGS (map, slice, diff, log, json)
+            # SCENE 3: SURGICAL CODE SLICING & NOISE KILLER
             lt = (t - s2_end) / max(0.1, s3_end - s2_end)
-            d.text((140, 74), "PILLAR 2  //  CODE, DIFFS & LOGS: map  •  slice  •  diff  •  log  •  json", font=f_tag, fill=GREEN)
-            d.text((140, 114), "Cut Bloat Before Anything Hits Prompt Context", font=f_h2, fill=WHITE)
+            draw_top_bar(d, "SEC 03: SURGICAL SLICING & NOISE KILLER", t)
 
-            # Top 4 metric tiles
-            metrics = [
-                ("bag slice", "89.4% cut", "1,359 -> 144 tok", CYAN),
-                ("bag diff", "98.9% cut", "23,779 -> ~266 tok", GOLD),
-                ("bag log", "99.4% cut", "7,845 -> 48 tok", GREEN),
-                ("bag json", "89.1% cut", "985 -> 107 tok", CYAN),
-            ]
-            mx = 140
-            mw = 392
-            mgap = 24
-            for title, big, sub, col in metrics:
-                rrect(d, [mx, 206, mx + mw, 360], 16, CARD_BG, outline=col, width=3)
-                d.text((mx + 24, 224), title, font=f_pill, fill=col)
-                d.text((mx + 24, 260), big, font=font(FONT_BOLD, 42), fill=WHITE)
-                d.text((mx + 24, 318), sub, font=f_term_sm, fill=MUTED)
-                mx += mw + mgap
+            # Left panel: bag slice + bag diff
+            draw_crt_window(d, (110, 86, 940, 868), "SURGICAL AST // SLICE + DIFF", CRT_CYAN, f_title=f_tag)
+            # Slice card
+            rrect(d, [144, 162, 906, 486], 12, (5, 15, 12, 235), outline=CRT_GREEN, width=2)
+            d.text((174, 182), "bag slice", font=f_cart, fill=CRT_GREEN)
+            d.text((544, 188), "89.4% SAVED", font=font(FONT_BOLD, 30), fill=CRT_AMBER)
+            d.text((174, 234), "1,359 -> 144 tokens  (1 symbol + imports)", font=f_term_sm, fill=CRT_WHITE)
+            rrect(d, [174, 274, 874, 298], 5, (64, 18, 22, 255))
+            rrect(d, [174, 274, 174 + int(700 * 0.106), 298], 5, CRT_GREEN)
+            d.text((174, 326), "> bag slice app/worker.py run_job", font=f_term_sm, fill=CRT_AMBER)
+            d.text((174, 362), "from pathlib import Path", font=f_term_sm, fill=CRT_MUTED)
+            d.text((174, 396), "def run_job(cfg):  # lines 42-79", font=f_term_sm, fill=CRT_GREEN)
+            d.text((174, 430), "    ...  # skipped 1,215 unrelated tok", font=f_term_sm, fill=CRT_CYAN)
 
-            p2_lines = [
-                ("$ bag map . --print", GOLD),
-                ("  Incremental (mtime_ns, size) AST + shell codemap & flags", MUTED),
-                ("$ bag slice app/worker.py run_job", GOLD),
-                ("  Extracts 1 symbol + imports + line numbers  (89.4% smaller)", GREEN),
-                ("$ bag diff --max-tokens 300", GOLD),
-                ("  Skips lockfiles/binaries, AST symbol summaries  (98.9% smaller)", CYAN),
-                ("$ bag log render.log", GOLD),
-                ("  Strips ANSI / \\r bars, dedupes, error windows  (99.4% smaller)", GREEN),
-                ("$ bag json response.json", GOLD),
-                ("  Instant structural schema + pipe table peek  (89.1% smaller)", CYAN),
-                ("+ Optional CLIs: ast-grep (AST) · difft (diffs) · scc (stats)", GOLD),
-            ]
-            draw_terminal(
+            # Diff card
+            rrect(d, [144, 514, 906, 838], 12, (5, 15, 12, 235), outline=CRT_AMBER, width=2)
+            d.text((174, 534), "bag diff", font=f_cart, fill=CRT_AMBER)
+            d.text((544, 540), "98.9% SAVED", font=font(FONT_BOLD, 30), fill=CRT_GREEN)
+            d.text((174, 586), "23,779 -> ~266 tokens  (lockfiles dropped)", font=f_term_sm, fill=CRT_WHITE)
+            rrect(d, [174, 626, 874, 650], 5, (64, 18, 22, 255))
+            rrect(d, [174, 626, 174 + max(12, int(700 * 0.011)), 650], 5, CRT_AMBER)
+            d.text((174, 678), "> bag diff --max-tokens 300", font=f_term_sm, fill=CRT_AMBER)
+            d.text((174, 714), "skip: package-lock.json, 2 binary PNGs", font=f_term_sm, fill=CRT_MUTED)
+            d.text((174, 748), "fn build_manifest(): +14/-6 lines", font=f_term_sm, fill=CRT_GREEN)
+            d.text((174, 782), "AST enclosing symbols stay intact", font=f_term_sm, fill=CRT_CYAN)
+
+            # Right panel: bag log zapping progress-bar static into 1 clean green traceback
+            draw_crt_window(d, (980, 86, 1810, 868), "NOISE KILLER // BAG LOG", CRT_GREEN, f_title=f_tag)
+            d.text((1014, 158), "bag log", font=f_cart, fill=CRT_GREEN)
+            d.text((1416, 164), "99.4% SAVED", font=font(FONT_BOLD, 30), fill=CRT_AMBER)
+            d.text((1014, 210), "7,845 -> 48 tokens  (ANSI / \\r / err windows)", font=f_term_sm, fill=CRT_WHITE)
+            rrect(d, [1014, 252, 1776, 838], 12, (4, 12, 9, 240), outline=CRT_RED if lt < 0.46 else CRT_GREEN, width=3)
+
+            if lt < 0.48:
+                static_rows = [
+                    "\\x1b[33m[##........]  21% downloading pkg...",
+                    "\\x1b[33m[####......]  43% compiling core.o",
+                    "\\x1b[31mWARN retry 11/99 cache miss",
+                    "\\x1b[33m[######....]  64% linking archive",
+                    "\\x1b[33m[########..]  81% stripping symbols",
+                    "\\x1b[32m[##########] 100% step 4 complete",
+                    "\\x1b[31mWARN retry 12/99 backoff 0.5s",
+                    "\\x1b[33m[###.......]  32% bundling assets",
+                    "\\x1b[31mERROR KeyError: 'scene_id'",
+                    "\\x1b[33m[#######...]  71% cleaning tmp...",
+                    "\\x1b[33m[#########.]  92% packing layers",
+                    "\\x1b[31mWARN spam repeated 418 times",
+                ]
+                scroll = int(t * 9.0)
+                for ri in range(13):
+                    txt = static_rows[(ri + scroll) % len(static_rows)]
+                    col = CRT_RED if "ERROR" in txt or "WARN" in txt else (225, 118, 62)
+                    d.text((1042, 276 + ri * 41), txt, font=f_term_sm, fill=col)
+                # Horizontal cyan laser zap sweep
+                if lt > 0.40:
+                    zp = (lt - 0.40) / 0.08
+                    zy = int(260 + zp * 568)
+                    d.rectangle([1018, zy - 8, 1772, zy + 8], fill=CRT_CYAN)
+                    d.line([(1018, zy), (1772, zy)], fill=CRT_WHITE, width=4)
+            else:
+                d.text((1046, 300), "> bag log build.log", font=f_term, fill=CRT_AMBER)
+                d.text((1046, 366), "[ZAPPED 418 ANSI / PROGRESS LINES]", font=f_term, fill=CRT_CYAN)
+                rrect(d, [1042, 444, 1748, 616], 10, (8, 36, 22, 240), outline=CRT_GREEN, width=3)
+                d.text((1068, 474), "ERR line 142: KeyError('scene_id')", font=font(FONT_MONO, 25), fill=CRT_GREEN)
+                d.text((1068, 522), "  in render_cut() -> aborting cleanly", font=f_term, fill=CRT_WHITE)
+                d.text((1068, 566), "  (real traceback preserved verbatim)", font=f_term_sm, fill=CRT_MUTED)
+                d.text((1046, 676), "48 tokens total (99.4% noise removed)", font=f_term, fill=CRT_GREEN)
+                d.text((1046, 728), "One glance. Zero scrolling.", font=f_term_sm, fill=CRT_AMBER)
+
+            # Bottom telemetry bar with bag json
+            rrect(d, [110, 896, 1810, 992], 12, (6, 17, 12, 235), outline=CRT_CYAN_DIM, width=2)
+            draw_centered_in(
                 d,
-                "Pillar 2 — read one symbol, cap diffs, compact noisy logs",
-                p2_lines,
-                box=(140, 396, W - 140, 960),
-                accent=GREEN,
-                progress=min(1.0, lt * 1.45),
-                fnt_line=font(FONT_MONO, 23),
-                line_step=41,
+                "> bag json response.json   |   985 -> 107 tokens (89.1% saved)   |   Instant schema peek",
+                110,
+                1810,
+                930,
+                f_term,
+                CRT_CYAN,
             )
 
         elif t < s4_end:
-            # SCENE 4: PILLAR 3 — FLEET, GUARD & HYGIENE (7 tools)
+            # SCENE 4: WARGAMES NORAD FLEET RADAR & GPU LOCK
             lt = (t - s3_end) / max(0.1, s4_end - s3_end)
-            p = ease_out_cubic(min(1.0, lt * 1.6))
-            d.text((140, 74), "PILLAR 3  //  FLEET, GUARD & HYGIENE", font=f_tag, fill=GOLD)
-            d.text((140, 114), "7 Operational Guardrails Built Into One CLI", font=f_h2, fill=WHITE)
+            draw_top_bar(d, "SEC 04: NORAD FLEET RADAR & GPU LOCK", t)
 
-            cards_top = [
-                ("bag guard", "PEP-446-safe flock", "Serializes GPU/CPU jobs,\nnice/ionice + RAM floor.", GOLD),
-                ("bag fleet", "Multi-PC load picker", "status | pick | sync\nDry-run rsync, no WoL.", CYAN),
-                ("bag scrub", "Pre-commit scrubber", "Catches secrets & blocklist\nterms + safe junk cleaner.", RED),
-                ("bag hooks", "Idempotent git gates", "pre-commit scrub --staged\npost-commit bag map.", GOLD),
-            ]
-            cards_bot = [
-                ("bag doctor", "Health & FTS5 check", "Index age, broken symlinks,\n>85% disk & fleet probe.", GREEN),
-                ("bag ports", "Port & GPU monitor", "Listening TCP ports, top\nprocs & AMD/NVIDIA busy %.", CYAN),
-                ("bag media", "H.264 spec card", "4-line ffprobe, Annex A\ncheck, contact sheet/crop.", GOLD),
-            ]
+            draw_crt_window(d, (110, 86, 1020, 994), "NORAD FLEET RADAR // bag fleet pick", CRT_GREEN, f_title=f_tag)
+            rcx, rcy, rmax = 565, 536, 315
+            # Radar rings & crosshairs
+            for frac in (0.25, 0.50, 0.75, 1.0):
+                rr = int(rmax * frac)
+                d.ellipse([rcx - rr, rcy - rr, rcx + rr, rcy + rr], outline=CRT_GREEN_MID if frac == 1.0 else CRT_GREEN_DIM, width=2 if frac == 1.0 else 1)
+            d.line([(rcx - rmax - 20, rcy), (rcx + rmax + 20, rcy)], fill=CRT_GREEN_DIM, width=1)
+            d.line([(rcx, rcy - rmax - 20), (rcx, rcy + rmax + 20)], fill=CRT_GREEN_DIM, width=1)
+            # Outer degree ticks
+            for deg in range(0, 360, 15):
+                ang = math.radians(deg)
+                r0 = rmax - (12 if deg % 45 == 0 else 6)
+                d.line(
+                    [(rcx + r0 * math.cos(ang), rcy + r0 * math.sin(ang)), (rcx + rmax * math.cos(ang), rcy + rmax * math.sin(ang))],
+                    fill=CRT_GREEN_MID if deg % 90 == 0 else CRT_GREEN_DIM,
+                    width=2 if deg % 90 == 0 else 1,
+                )
 
-            y_slide = int((1.0 - p) * 28)
-            cw1, ch1, gap = 392, 272, 24
-            cx0 = 140
-            for idx, (cmd, sub, desc, col) in enumerate(cards_top):
-                cx = cx0 + idx * (cw1 + gap)
-                cy = 236 + y_slide
-                rrect(d, [cx, cy, cx + cw1, cy + ch1], 18, CARD_BG, outline=col, width=3)
-                d.text((cx + 28, cy + 28), cmd, font=f_card_cmd, fill=col)
-                d.text((cx + 28, cy + 78), sub, font=font(FONT_BOLD, 24), fill=WHITE)
-                for li, ln in enumerate(desc.splitlines()):
-                    d.text((cx + 28, cy + 138 + li * 34), ln, font=f_card_desc, fill=MUTED)
+            # Rotating phosphor sweep beam with fading trail
+            sweep_ang = t * 2.45
+            for k in range(18):
+                a_back = sweep_ang - k * 0.045
+                alpha = int(135 * (1.0 - k / 18.0) ** 1.7)
+                ex = rcx + rmax * math.cos(a_back)
+                ey = rcy + rmax * math.sin(a_back)
+                d.line([(rcx, rcy), (ex, ey)], fill=(57, 255, 138, alpha), width=6 if k < 3 else 4)
+            d.line([(rcx, rcy), (rcx + rmax * math.cos(sweep_ang), rcy + rmax * math.sin(sweep_ang))], fill=CRT_WHITE, width=3)
 
-            cw2 = 526
-            cx2_0 = (W - (cw2 * 3 + gap * 2)) // 2
-            for idx, (cmd, sub, desc, col) in enumerate(cards_bot):
-                cx = cx2_0 + idx * (cw2 + gap)
-                cy = 552 + y_slide
-                rrect(d, [cx, cy, cx + cw2, cy + ch1], 18, CARD_BG, outline=col, width=3)
-                d.text((cx + 30, cy + 28), cmd, font=f_card_cmd, fill=col)
-                d.text((cx + 30, cy + 78), sub, font=font(FONT_BOLD, 25), fill=WHITE)
-                for li, ln in enumerate(desc.splitlines()):
-                    d.text((cx + 30, cy + 138 + li * 34), ln, font=f_card_desc, fill=MUTED)
+            # Plot the 6 fleet nodes
+            for name, r_frac, ang, load_pct, col, is_pick in radar_nodes:
+                nx = int(rcx + rmax * r_frac * math.cos(ang))
+                ny = int(rcy + rmax * r_frac * math.sin(ang))
+                if is_pick and lt > 0.30:
+                    pr = 18 + int(8 * math.sin(t * 10.0))
+                    d.ellipse([nx - pr, ny - pr, nx + pr, ny + pr], outline=CRT_GREEN, width=3)
+                    d.line([(nx - pr - 8, ny), (nx + pr + 8, ny)], fill=CRT_GREEN, width=2)
+                    d.line([(nx, ny - pr - 8), (nx, ny + pr + 8)], fill=CRT_GREEN, width=2)
+                d.ellipse([nx - 8, ny - 8, nx + 8, ny + 8], fill=col, outline=CRT_WHITE, width=2)
+                lbl = f"{name} ({load_pct}%)"
+                lx = nx + 16 if nx < rcx + 80 else nx - 16 - d.textbbox((0, 0), lbl, font=f_term_sm)[2]
+                ly = ny - 12
+                d.text((lx, ly), lbl, font=f_term_sm, fill=CRT_GREEN if (is_pick and lt > 0.30) else col)
 
-            # Bottom proof bar
-            rrect(d, [140, 876, W - 140, 954], 14, (14, 19, 28), outline=CARD_BORDER, width=2)
-            draw_centered_in(
-                d,
-                "Example: bag guard --lock gpu --min-free-mb 4096 -- <cmd>    |    bag media clip.mp4 --sheet grid.jpg",
-                140,
-                W - 140,
-                902,
-                f_term_sm,
-                WHITE,
-            )
+            status_txt = "LOCK: ASUS (11% CPU)  |  0.19s warm SSH" if lt > 0.30 else "SCANNING 6 FLEET NODES..."
+            draw_centered_in(d, status_txt, 110, 1020, 916, f_term, CRT_GREEN if lt > 0.30 else CRT_CYAN)
+
+            # Right column: 3 hardware status modules
+            # 1) Animated glowing padlock (bag guard --lock gpu)
+            locked = lt >= 0.35
+            lock_col = CRT_GREEN if locked else CRT_AMBER
+            draw_crt_window(d, (1054, 86, 1810, 404), "bag guard --lock gpu", lock_col, f_title=f_tag)
+            # Padlock graphic centered left inside module
+            px, py = 1172, 232
+            snap = ease_out_cubic(min(1.0, max(0.0, (lt - 0.20) / 0.16)))
+            shackle_lift = int((1.0 - snap) * 26)
+            d.arc([px - 38, py - 76 - shackle_lift, px + 38, py - 2 - shackle_lift], 180, 360, fill=lock_col, width=10)
+            d.line([(px - 38, py - 39 - shackle_lift), (px - 38, py - 6 - shackle_lift)], fill=lock_col, width=10)
+            d.line([(px + 38, py - 39 - shackle_lift), (px + 38, py - 6)], fill=lock_col, width=10)
+            rrect(d, [px - 52, py - 8, px + 52, py + 76], 12, (12, 34, 22, 255), outline=lock_col, width=4)
+            d.ellipse([px - 10, py + 18, px + 10, py + 38], fill=lock_col)
+            d.polygon([(px - 5, py + 32), (px + 5, py + 32), (px + 9, py + 56), (px - 9, py + 56)], fill=lock_col)
+
+            d.text((1268, 188), "LOCKED [PEP-446 FLOCK]" if locked else "ACQUIRING MUTEX...", font=font(FONT_BOLD, 30), fill=lock_col)
+            d.text((1268, 240), "Heavy GPU/CPU renders queue cleanly.", font=f_term_sm, fill=CRT_WHITE)
+            d.text((1268, 274), "Zero colliding jobs or OOM crashes.", font=f_term_sm, fill=CRT_MUTED)
+            d.text((1268, 320), "nice -n 19  |  RAM floor guard", font=f_term_sm, fill=CRT_CYAN)
+
+            # 2) bag scrub ALL CLEAR
+            draw_crt_window(d, (1054, 434, 1810, 698), "bag scrub --staged", CRT_GREEN, f_title=f_tag)
+            led_on = int(t * 4.0) % 2 == 0
+            d.ellipse([1094, 528, 1126, 560], fill=CRT_GREEN if led_on else CRT_GREEN_MID, outline=CRT_WHITE, width=2)
+            d.text((1154, 514), "ALL CLEAR // 0 LEAKED KEYS", font=font(FONT_BOLD, 34), fill=CRT_GREEN)
+            d.text((1154, 574), "Blocks API tokens, .env values, and junk", font=f_term_sm, fill=CRT_WHITE)
+            d.text((1154, 608), "inside pre-commit hooks before you push.", font=f_term_sm, fill=CRT_MUTED)
+
+            # 3) bag media ALL CLEAR
+            draw_crt_window(d, (1054, 728, 1810, 994), "bag media clip.mp4", CRT_CYAN, f_title=f_tag)
+            d.ellipse([1094, 822, 1126, 854], fill=CRT_CYAN if not led_on else CRT_GREEN, outline=CRT_WHITE, width=2)
+            d.text((1154, 808), "ALL CLEAR // H.264 L4.1", font=font(FONT_BOLD, 34), fill=CRT_CYAN)
+            d.text((1154, 868), "4-line ffprobe card, Annex A bitrate check,", font=f_term_sm, fill=CRT_WHITE)
+            d.text((1154, 902), "and contact sheet proof for every render.", font=f_term_sm, fill=CRT_MUTED)
 
         elif t < s5_end:
-            # SCENE 5: SKILLS & AGENTS (AGENTS_SNIPPET.md + drop-in agent skill)
+            # SCENE 5: 9 OPEN-SOURCE COMPANION POWER-UPS (ARCADE CARTRIDGE DECK)
             lt = (t - s4_end) / max(0.1, s5_end - s4_end)
-            p = ease_out_cubic(min(1.0, lt * 1.6))
-            y_off = int((1.0 - p) * 30)
-            draw_centered(d, "DROP-IN AGENT INTEGRATION", 82, f_tag, CYAN)
-            draw_centered(d, "One Snippet. One Skill. Six Harnesses.", 126 + y_off, f_h1, WHITE)
-            draw_centered(d, "AGENTS_SNIPPET.md + agent skill  •  17 bag commands  •  optional: ast-grep, difft, scc", 232, f_sub, GOLD)
+            draw_top_bar(d, "SEC 05: 6 AGENTS + 9 COMPANION CARTRIDGES", t)
+            draw_centered_ov(d, "ONE SNIPPET. SIX AGENTS. NINE POWER-UPS.", 76, font(FONT_BOLD, 48), CRT_WHITE)
+            draw_centered_ov(d, "AGENTS_SNIPPET.md + agent skill  |  Zero extra pip packages", 140, f_tag, CRT_AMBER)
 
-            # 6 agent badges (2 rows of 3)
-            agents = [
-                ("Claude Code", CYAN),
-                ("Antigravity", GOLD),
-                ("Cursor", GREEN),
-                ("Codex", CYAN),
-                ("Grok", GOLD),
-                ("Hermes", GREEN),
-            ]
-            bw, bh, gx, gy = 480, 120, 40, 32
-            bx0 = (W - (bw * 3 + gx * 2)) // 2
-            for i, (name, col) in enumerate(agents):
-                r = i // 3
-                c = i % 3
-                bx = bx0 + c * (bw + gx)
-                by = 326 + r * (bh + gy) + y_off
-                rrect(d, [bx, by, bx + bw, by + bh], 18, CARD_BG, outline=col, width=3)
-                draw_centered_in(d, name, bx, bx + bw, by + 34, font(FONT_BOLD, 38), WHITE)
+            # Top shelf: 6 agents
+            aw, ah, agap = 266, 76, 20
+            ax0 = (W - (aw * 6 + agap * 5)) // 2
+            for ai, aname in enumerate(agents):
+                ax = ax0 + ai * (aw + agap)
+                lit = lt * 8.0 > ai * 0.6
+                ac = CRT_CYAN if lit else CRT_CYAN_DIM
+                rrect(d, [ax, 198, ax + aw, 198 + ah], 10, (6, 20, 24, 235), outline=ac, width=3 if lit else 2)
+                draw_centered_in(d, aname, ax, ax + aw, 220, f_agent, CRT_WHITE if lit else CRT_MUTED)
 
-            # Snippet summary card
-            rrect(d, [180, 646, W - 180, 938], 18, (12, 16, 24), outline=GREEN, width=3)
-            d.text((222, 676), "AGENTS_SNIPPET.md  —  discovery & efficiency rule:", font=f_pill, fill=GREEN)
-            rules = [
-                "1. Cold-start with bag ctx <repo>   |   Locate with bag find & bag tool",
-                "2. Scan with bag map   |   Read one function with bag slice",
-                "3. Cap diffs (bag diff), compact logs (bag log), peek JSON (bag json)",
-                "4. Lock jobs (bag guard), scan leaks (bag scrub), respect danger flags",
-                "5. Optional companion CLIs: ast-grep (AST) · difft (diffs) · scc (stats)",
-            ]
-            for ri, ln in enumerate(rules):
-                d.text((222, 728 + ri * 38), ln, font=f_term_sm, fill=WHITE)
+            # 3x3 arcade ROM cartridge deck
+            cw, ch, gx, gy = 532, 166, 36, 28
+            cx0 = (W - (cw * 3 + gx * 2)) // 2
+            cy0 = 324
+            for ci, (cname, crole, ccol) in enumerate(companions):
+                row = ci // 3
+                col_i = ci % 3
+                cx = cx0 + col_i * (cw + gx)
+                cy = cy0 + row * (ch + gy)
+                lit = lt * 10.5 > ci
+                ec = ccol if lit else (28, 48, 40)
+                bg = (8, 22, 17, 238) if lit else (5, 12, 10, 210)
+                # Notched cartridge body
+                rrect(d, [cx, cy, cx + cw, cy + ch], 12, bg, outline=ec, width=4 if lit else 2)
+                # Cartridge top label slot notch
+                d.rectangle([cx + 26, cy + 16, cx + cw - 26, cy + 40], fill=(4, 12, 9, 255), outline=ec, width=1)
+                led = ccol if lit else (34, 48, 42)
+                d.ellipse([cx + 38, cy + 22, cx + 52, cy + 36], fill=led)
+                d.text((cx + 66, cy + 18), f"CART-0{ci + 1} // {'READY' if lit else 'LOAD '}", font=font(FONT_MONO_REG, 15), fill=ec)
+                d.text((cx + 34, cy + 62), cname, font=font(FONT_MONO, 40), fill=CRT_WHITE if lit else CRT_MUTED)
+                d.text((cx + 34, cy + 116), crole, font=f_cart_sub, fill=ec)
+
+            rrect(d, [110, 916, 1810, 992], 12, (6, 17, 12, 235), outline=CRT_GREEN_DIM, width=2)
+            draw_centered_in(
+                d,
+                "Install only the companion CLIs you already use  |  bag doctor checks every index & binary",
+                110,
+                1810,
+                940,
+                f_term,
+                CRT_GREEN,
+            )
 
         else:
-            # SCENE 6: CLOSER & INSTALL
+            # SCENE 6: CLASSIC 80s OUTRO TERMINAL
             lt = (t - s5_end) / max(0.1, total_dur - s5_end)
-            p = ease_out_cubic(min(1.0, lt * 1.5))
-            draw_centered(d, "ZERO PIP DEPS   •   PYTHON 3.9+ STDLIB   •   MIT LICENSED", 78, f_tag, CYAN)
-            draw_centered(d, "99.5% TOKENS SAVED", 124, f_num, GOLD)
+            draw_top_bar(d, "SEC 06: CLONE, INSTALL & RUN", t)
 
-            bar_x0, bar_w = 220, 1480
-            d.text((bar_x0, 304), "BLIND SEARCH + SCHEMA DUMP:  32,106 tokens", font=f_term, fill=RED)
-            rrect(d, [bar_x0, 344, bar_x0 + int(bar_w * min(1.0, p * 1.2)), 398], 12, RED)
+            draw_centered_ov(d, "32,085  ->  68 TOKENS", 94, font(FONT_BOLD, 74), CRT_GREEN)
+            draw_centered_ov(d, "99.8% SAVED  //  1.37 ms SQLite FTS5  //  0.19s WARM FLEET", 184, f_tag, CRT_CYAN)
 
-            d.text((bar_x0, 426), "BAG OF TRICKS v2.1:   151 tokens", font=f_term, fill=GREEN)
-            rrect(d, [bar_x0, 466, bar_x0 + bar_w, 520], 12, (26, 33, 46))
-            rrect(d, [bar_x0, 466, bar_x0 + max(18, int(bar_w * 0.005)), 520], 8, GREEN)
-            d.text((bar_x0 + 36, 480), "0.47% of original context  |  1.07 ms SQLite FTS5", font=f_term_sm, fill=WHITE)
+            draw_crt_window(d, (110, 246, 1810, 748), "CAP'N JULES' BAG OF TRICKS v2.1 // SIGN-OFF", CRT_GREEN, f_title=f_tag)
+            out_lines = [
+                ("> git clone https://github.com/jollyroger1480/", CRT_AMBER),
+                ("    capn-jules-bag-of-tricks.git", CRT_AMBER),
+                ("> ./install.sh && bag bench", CRT_GREEN),
+                ("", CRT_WHITE),
+                ("[OK] 32,085 -> 68 tokens (99.8% saved // 1.37 ms FTS5)", CRT_CYAN),
+                ("[OK] slice -89.4%  |  diff -98.9%  |  log -99.4%", CRT_CYAN),
+                ("[READY] HAPPY HACKING, CAPTAIN.", CRT_GREEN),
+            ]
+            max_chars = int(sum(len(txt) for txt, _ in out_lines) * min(1.0, lt * 1.65))
+            used = 0
+            lx, ly = 160, 336
+            last_x, last_y = lx, ly
+            for txt, col in out_lines:
+                if used >= max_chars:
+                    break
+                show = txt[: max_chars - used]
+                d.text((lx, ly), show, font=f_term_lg, fill=col)
+                last_x = lx + d.textbbox((0, 0), show, font=f_term_lg)[2] + 8
+                last_y = ly
+                used += len(txt)
+                ly += 54
+            draw_block_cursor(d, last_x, last_y + 4, 30, CRT_GREEN, t)
 
-            rrect(d, [180, 580, W - 180, 932], 22, CARD_BG, outline=GOLD, width=3)
-            draw_centered(d, "CAP'N JULES' BAG OF TRICKS v2.1", 618, f_h2, WHITE)
-            draw_centered(
+            rrect(d, [180, 796, 1740, 956], 14, (6, 20, 14, 240), outline=CRT_AMBER, width=3)
+            draw_centered_in(d, "MIT LICENSE  //  ZERO PIP DEPS  //  @jollyroger1480", 180, 1740, 826, font(FONT_BOLD, 38), CRT_AMBER)
+            draw_centered_in(
                 d,
-                "git clone github.com/jollyroger1480/capn-jules-bag-of-tricks",
-                706,
+                "Python 3.9+ stdlib  |  Daily 4:15 AM timer via ./install.sh --systemd",
+                180,
+                1740,
+                894,
                 f_term,
-                CYAN,
-            )
-            draw_centered(
-                d,
-                "./install.sh --systemd   # daily 4:15 AM off-peak timer",
-                760,
-                f_term,
-                GREEN,
-            )
-            draw_centered(
-                d,
-                "Verify on your own rig:  bag bench --projects 100 --tools 150",
-                820,
-                f_term_sm,
-                WHITE,
-            )
-            draw_centered(
-                d,
-                "Python 3.9+ stdlib  •  Zero pip dependencies  •  MIT License  •  @jollyroger1480",
-                874,
-                f_term_sm,
-                GOLD,
+                CRT_WHITE,
             )
 
-        proc.stdin.write(frame.tobytes())
+        # Bottom phosphor progress bar
+        prog_w = int(W * (t / total_dur))
+        d.rectangle([0, H - 8, prog_w, H], fill=CRT_GREEN)
+        if prog_w > 6:
+            d.rectangle([max(0, prog_w - 14), H - 8, prog_w, H], fill=CRT_AMBER)
+
+        fade = 1.0
+        if t > total_dur - 0.85:
+            fade = max(0.0, (total_dur - t) / 0.85)
+        proc.stdin.write(composite_crt(base_arr, ov, fade=fade))
 
     proc.stdin.close()
     rc = proc.wait()

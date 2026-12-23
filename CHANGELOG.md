@@ -2,6 +2,19 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.3.0] - 2026-12-23
+
+### Added
+
+- `fleet/fleet-drift` and `fleet/fleet-drift.example.toml`: standalone multi-host file drift detector, MD5 read-back pusher, git clone fast-forwarder, toolchain version checker, scratch sweeper, and incremental ledger runner (`--auto`, `--verify`, `--status`). Zero hardcoded host names or paths; the reference host and trees come strictly from config.
+- `fleet/fleet-pick/` (`fleet_pick.py`, `box_probe.py`, `runner.py`, `fleet-pick.example.toml`, `manifest.example.toml`): standalone multi-host job scheduler and remote scratch runner (`fleet-pick run --sync DIR -- CMD`) with per-host CPU/RAM/build caps, child-subreaper cleanup, and shared benchmark lock coordination.
+- `fleet` config block in `config.json` (`timing_locks`, `timing_units`, `timing_loops`, `timing_tools`) so `bag fleet status` and `bag fleet pick` share the same benchmark timing-session rule as `fleet-pick`.
+
+### Changed
+
+- `bag fleet pick` never selects a host that is in an active timing session (holding an exclusive `WRITE` lock on a configured timing lock file, running a configured drain unit, or running a referee/triage timing process), while still allowing hosts where a canary service is merely idle/waiting. When every awake host is timing, `bag fleet pick` explains why on `stderr` and exits `75` (`EX_TEMPFAIL`).
+- `bag fleet status` annotates hosts in an active timing session with `| TIMING: <reason>`.
+
 ## [2.2.0] - 2026-12-23
 
 ### Added

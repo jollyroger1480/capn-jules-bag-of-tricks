@@ -1,0 +1,15 @@
+# Example fleet host manifest (referenced by fleet-pick.example.toml)
+[hosts.hub]
+hostname = "hub-pc"
+
+[hosts.studio]
+hostname = "studio-pc"
+
+[hosts.worker-mini]
+hostname = "worker-mini-pc"
+
+[hosts.builder-a]
+hostname = "builder-a-pc"
+
+[hosts.builder-b]
+hostname = "builder-b-pc"

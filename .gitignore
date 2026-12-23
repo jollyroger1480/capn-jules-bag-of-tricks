@@ -8,3 +8,6 @@ media/_*
 media/*.mp4
 !media/capn_jules_bag_of_tricks_launch_1080p.mp4
 *.bak
+fleet/fleet-drift.toml
+fleet/fleet-pick/fleet-pick.toml
+fleet/fleet-pick/manifest.toml

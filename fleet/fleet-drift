@@ -1,0 +1,1369 @@
+#!/usr/bin/env python3
+"""fleet-drift: keep the whole fleet in sync and clean: file drift, push, toolchain versions, trash sweep.
+
+Hard rule (2026-12-17): every change lands on every box in the same job and is read back.
+Which trees belong on which box, the intended per-box differences and the sweep limits live in
+fleet-drift.toml next to this file. Every mode only reports unless --push or --apply is given.
+
+  fleet-drift                         files whose md5 differs, or that a box is missing
+  fleet-drift --push [KEY ...]        copy the source host's file to every box that differs, then read md5s back
+  fleet-drift --push --settle 15      the same, but trees still being edited are left for next time
+  fleet-drift --auto                  the nightly run (fleet-drift.timer): push what changed since the ledger
+  fleet-drift --verify                read every box and refresh the ledger; copies nothing
+  fleet-drift --status                one line from the ledger: last run, pushes, boxes, conflicts
+  fleet-drift --toolchain             rustc/cargo/gcc/cmake/... version per box (report only)
+  fleet-drift --sweep                 dry run: list the known scratch that would be deleted
+  fleet-drift --sweep --apply         print that list, then delete it
+Options: --hosts hub,studio,...  --json  --config FILE  -v
+
+Push: the configured source host is the source of truth. A box whose copy is NEWER is a conflict and is skipped;
+--force overwrites it (the old copy stays as *.bak-<date>-drift), --newest takes the newest copy
+instead. A file missing on a box is copied when its tree has mirror = true or when its key or a
+prefix of it is named. Files that exist only off the source host are copied only when named. Nothing is ever
+deleted by a push.
+
+By design: [[allow]] lets named boxes differ on a key; [[only]] says which boxes a group of keys
+belongs on (hosts = [] = compared nowhere). Both need a reason; -v prints what they hide. A dead link
+is still reported there, unless the [[allow]] says dead_link = true.
+
+Settle guard: a tree with a file changed in the last N minutes, or with uncommitted changes in git, is
+held for this round and named. check = "command" on a tree must exit 0 on the source host before any of it is
+pushed, with or without --settle. hold = "why" on a tree means compare only, never push.
+[[together]] keys wait for as long as the tree they belong to is held.
+
+Ledger (state dir under [auto]): the md5, size and times of every source-host file, and what each box held when
+it was last read. --auto compares the source host with it and contacts only the boxes a changed file is meant for,
+so a night without changes does no remote work. A box is read in full when it was offline last time;
+every box is read when the ledger is missing, unreadable, from another config, or verify_days old.
+fleet-drift.log next to it gets one line per run and per pushed file. [[repo]] clones are
+fast-forwarded to the source host's pushed commit. Anything open for over a day is reported once.
+
+Sweep: removes only the classes under [sweep] in the config, and only when old enough, owned by
+us, not used by a live process and not part of a running swarm job. If a job journal cannot be
+read, every class that depends on it is skipped. Each box checks again right before deleting.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+DAY = 86400
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+# A remote box runs this file's own source, sent over stdin with its input, so the boxes need no
+# copy of the tool and no path shows up on a command line (the live-process check reads those).
+BOOT = ('import json,sys; d=json.load(sys.stdin); g={"__name__":"fleet_agent"}; '
+        'exec(compile(d["src"],"fleet-drift","exec"),g); g["agent_main"](d["mode"],d["arg"])')
+
+
+# ---- config --------------------------------------------------------------------------------
+
+def default_config() -> str:
+    here = os.path.dirname(os.path.realpath(__file__))
+    own = os.path.join(here, "fleet-drift.toml")
+    return own if os.path.exists(own) else os.path.join(here, "fleet-drift.example.toml")
+
+
+def source_host(cfg: dict) -> str:
+    """Reference host name from config (`source_host`, `[auto].source_host`, first local host, or first host)."""
+    if s := cfg.get("source_host") or (cfg.get("auto") or {}).get("source_host"):
+        return str(s)
+    hosts = cfg.get("hosts") or {}
+    for h, info in hosts.items():
+        if isinstance(info, dict) and info.get("local"):
+            return h
+    return next(iter(hosts), "")
+
+
+def load_config(path: str | None = None) -> dict:
+    import tomllib
+    with open(path or default_config(), "rb") as fh:
+        cfg = tomllib.load(fh)
+    for tree in cfg["tree"]:
+        unknown = set(tree["hosts"]) - set(cfg["hosts"])
+        if unknown:
+            raise ValueError(f"{tree['root']}: unknown host {sorted(unknown)}")
+        ref = tree.pop("exclude_top_from", None)
+        if ref:
+            file, _, dotted = ref.rpartition(":")
+            with open(os.path.expanduser(file)) as fh:
+                node = json.load(fh)
+            for part in dotted.split("."):
+                node = node[part]
+            tree["exclude_top"] = [*tree.get("exclude_top", []), *node]
+        tree["never"] = cfg.get("never", [])
+        tree["never_files"] = cfg.get("never_files", [])
+    for repo in cfg.get("repo", []):
+        if unknown := set(repo["hosts"]) - set(cfg["hosts"]):
+            raise ValueError(f"{repo['path']}: unknown host {sorted(unknown)}")
+    for rule in [*cfg.get("allow", []), *cfg.get("only", [])]:
+        name = rule.get("key") or rule.get("keys")
+        unknown = set(rule["hosts"]) - set(cfg["hosts"])
+        if unknown:
+            raise ValueError(f"{name}: unknown host {sorted(unknown)}")
+        if not rule.get("reason"):
+            raise ValueError(f"{name}: an intended difference needs a reason")
+    return cfg
+
+
+# ---- manifest ------------------------------------------------------------------------------
+
+def tree_match(tree: dict, rel: str) -> bool:
+    """Does the file at <root>/<rel> belong to this tree?"""
+    parts = rel.split("/")
+    name = parts[-1]
+    if len(parts) > 1 and not tree.get("recursive"):
+        return False
+    if any(e in p for e in tree.get("exclude", []) for p in parts):
+        return False
+    if rel not in tree.get("allow_never_files", []) and any(
+            n in f"{tree['root']}/{rel}" for n in tree.get("never", [])):
+        return False
+    if any(fnmatch.fnmatch(name, g) for g in tree.get("never_files", [])):
+        return False
+    if any(fnmatch.fnmatch(parts[0], g) for g in tree.get("exclude_top", [])):
+        return False
+    if tree.get("suffixes") and not name.endswith(tuple(tree["suffixes"])):
+        return False
+    return not tree.get("names") or any(fnmatch.fnmatch(name, g) for g in tree["names"])
+
+
+def tree_for(cfg: dict, host: str, key: str) -> dict | None:
+    """The tree that puts this key on this host, or None when it does not belong there."""
+    found = None
+    for tree in cfg["tree"]:
+        root = tree["root"] + "/"
+        if host in tree["hosts"] and key.startswith(root) and tree_match(tree, key[len(root):]):
+            if tree.get("mirror"):
+                return tree
+            found = found or tree
+    return found
+
+
+def path_on(cfg: dict, host: str, key: str) -> str:
+    """Where this key lives on this host (`at` moves a tree to another root)."""
+    tree = tree_for(cfg, host, key)
+    root = (tree or {}).get("at", {}).get(host)
+    return root + key[len(tree["root"]):] if root else key
+
+
+def host_trees(cfg: dict, host: str) -> list[dict]:
+    return [{**t, "base": t.get("at", {}).get(host, t["root"])} for t in cfg["tree"] if host in t["hosts"]]
+
+
+BROKEN = "broken link"
+
+
+def scan_local(trees: list[dict], known: dict[str, list] | None = None,
+               stats: dict[str, list] | None = None) -> dict[str, list]:
+    """{key: [md5, mtime, is a symlink]} for this box's trees.
+
+    known = {key: [md5, size, mtime_ns, ctime_ns]}: a file whose size and times still match is not
+    read again. stats, when given, is filled in the same shape."""
+    out = {}
+    for tree in trees:
+        base = os.path.expanduser(tree["base"])
+        seen = set()
+        for d, dirs, files in os.walk(base, followlinks=bool(tree.get("follow_links"))):
+            if (real := os.path.realpath(d)) in seen:  # a link loop
+                dirs[:] = []
+                continue
+            seen.add(real)
+            rel_dir = os.path.relpath(d, base)
+            prefix = "" if rel_dir == "." else rel_dir + "/"
+            if not tree.get("recursive"):
+                dirs[:] = []
+            dirs[:] = [x for x in dirs if not any(e in x for e in tree.get("exclude", []))
+                       and not any(n in f"/{x}" for n in tree.get("never", []))]
+            for f in files:
+                p = os.path.join(d, f)
+                key = f"{tree['root']}/{prefix}{f}"
+                if key in out or not tree_match(tree, prefix + f):
+                    continue
+                if os.path.islink(p) and not os.path.exists(p):  # e.g. a link into another box's home
+                    out[key] = [BROKEN, int(os.lstat(p).st_mtime), True]
+                    continue
+                if not os.path.isfile(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                    sig = [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+                    old = (known or {}).get(key)
+                    if old and old[1:] == sig:
+                        md5 = old[0]
+                    else:
+                        with open(p, "rb") as fh:
+                            md5 = hashlib.file_digest(fh, "md5").hexdigest()
+                    out[key] = [md5, int(st.st_mtime), os.path.islink(p)]
+                    if stats is not None:
+                        stats[key] = [md5, *sig]
+                except OSError:
+                    pass
+    return out
+
+
+def dead_link_ok(cfg: dict, host: str, key: str) -> bool:
+    """An [[allow]] with dead_link = true: the link is copied there on purpose, its target is not."""
+    return any(r.get("dead_link") and host in r["hosts"] and fnmatch.fnmatch(key, r["key"]) for r in cfg.get("allow", []))
+
+
+def exempt_reason(cfg: dict, host: str, key: str) -> str | None:
+    """Why this box may differ on this key ([[allow]] and [[only]] in the config), or None."""
+    for rule in cfg.get("allow", []):
+        if host in rule["hosts"] and fnmatch.fnmatch(key, rule["key"]):
+            return rule.get("reason", "no reason given")
+    for rule in cfg.get("only", []):
+        if host not in rule["hosts"] and any(fnmatch.fnmatch(key, g) for g in rule["keys"]):
+            return rule.get("reason", "no reason given")
+    return None
+
+
+def by_design(scans: dict[str, dict[str, list]], cfg: dict) -> dict[str, list[str]]:
+    """{reason: keys} for what the rules hide: keys that would be drift rows without them."""
+    bare = {r["key"]: r["md5"] for r in compare(scans, {**cfg, "allow": [], "only": []})}
+    real = {r["key"]: r["md5"] for r in compare(scans, cfg)}
+    out: dict[str, list[str]] = {}
+    for key, md5s in bare.items():
+        if real.get(key) != md5s:
+            why = next((w for h in md5s if (w := exempt_reason(cfg, h, key))), None)
+            out.setdefault(why or "?", []).append(key)
+    return out
+
+
+def compare(scans: dict[str, dict[str, list]], cfg: dict) -> list[dict]:
+    """Drift rows. Only the boxes a key belongs on count; intended differences are dropped."""
+    rows = []
+    for key in sorted(set().union(*scans.values())):
+        hosts = [h for h in scans if tree_for(cfg, h, key)
+                 and (exempt_reason(cfg, h, key) is None
+                      or scans[h].get(key, [""])[0] == BROKEN and not dead_link_ok(cfg, h, key))]
+        seen = {h: scans[h].get(key) for h in hosts}
+        present = {h: v for h, v in seen.items() if v}
+        md5s = {h: (v[0] if v else None) for h, v in seen.items()}
+        if not present or len(set(md5s.values())) == 1 and BROKEN not in md5s.values():
+            continue
+        src = source_host(cfg)
+        newest = max(present, key=lambda h: (present[h][0] != BROKEN, present[h][1], h == src))
+        source = src if src in present and present[src][0] != BROKEN else newest
+        newer = [h for h, v in present.items() if v[0] not in (present[source][0], BROKEN) and v[1] > present[source][1]]
+        rows.append({"key": key, "md5": md5s, "source": source, "newest": newest, "newer": newer,
+                     "links": [h for h, v in present.items() if len(v) > 2 and v[2]],
+                     "missing": [h for h, v in md5s.items() if v is None]})
+    return rows
+
+
+def plan_push(rows: list[dict], cfg: dict, named: list[str] = (), force: bool = False,
+              newest: bool = False) -> tuple[list[dict], list[str]]:
+    """(copies, skipped): copies = {key, source, targets}; skipped = why something stays different."""
+    copies, skipped = [], []
+    for row in rows:
+        key, md5s = row["key"], row["md5"]
+        source = row["newest"] if newest else row["source"]
+        is_named = any(key.startswith(p) for p in named)
+        src = source_host(cfg)
+        if src in row["missing"] and not is_named:
+            skipped.append(f"{key}: not on {src}, only on {','.join(h for h in md5s if md5s[h])}; name it to copy it")
+            continue
+        targets = []
+        for host in md5s:
+            if md5s[host] == md5s[source]:
+                continue
+            if md5s[host] is None and not is_named and not tree_for(cfg, host, key).get("mirror"):
+                skipped.append(f"{key}: missing on {host}; name it to copy it")
+            elif host in row["links"]:
+                skipped.append(f"{key}: a symlink on {host}; copying would replace the link, so fix what it points to")
+            elif host in row["newer"] and not newest and not force:
+                skipped.append(f"{key}: {host} has a newer copy than {source}; check it, then --force or --newest")
+            else:
+                targets.append(host)
+        if targets:
+            copies.append({"key": key, "source": source, "targets": targets})
+    return copies, skipped
+
+
+# ---- settle guard ---------------------------------------------------------------------------
+
+def git(path: str, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=300,
+                          env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", **(env or {})})
+
+
+def uncommitted(path: str) -> str:
+    """Why this directory's git state is not finished work, or "" (also when it is in no repo)."""
+    done = git(path, "status", "--porcelain", "--untracked-files=no", "--", ".")
+    if done.returncode != 0:
+        return "" if "not a git repository" in done.stderr else "git status failed: " + done.stderr.strip()[-120:]
+    n = len(done.stdout.splitlines())
+    return f"{n} uncommitted change{'s' * (n != 1)} in git" if n else ""
+
+
+def unsettled(cfg: dict, local_scan: dict[str, list], minutes: float, now: float | None = None) -> dict[str, str]:
+    """{tree root: why} for trees on this box that are still being edited."""
+    now = time.time() if now is None else now
+    src = source_host(cfg)
+    out: dict[str, str] = {}
+    for tree in cfg["tree"]:
+        root = tree["root"]
+        if src not in tree["hosts"] or root in out or not os.path.isdir(os.path.expanduser(root)):
+            continue
+        fresh = [k for k, v in local_scan.items() if abs(now - v[1]) < minutes * 60 and k.startswith(root + "/")
+                 and tree_match(tree, k[len(root) + 1:])]
+        why = f"{fresh[0].rpartition('/')[2]} changed in the last {minutes:g} min" if fresh else \
+            uncommitted(os.path.expanduser(root))
+        if why:
+            out[root] = why
+    return out
+
+
+def split_held(rows: list[dict], cfg: dict, busy: dict[str, str]) -> tuple[list[dict], dict[str, list]]:
+    """(rows free to push, {root: [why, how many files differ, on purpose]})."""
+    free, held = [], {root: [why, 0, False] for root, why in busy.items()}
+    for row in rows:
+        key, stop = row["key"], None
+        for rule in cfg.get("together", []):  # files outside a tree that belong to the work in it
+            if rule["with"] in busy and any(fnmatch.fnmatch(key, k) for k in rule["keys"]):
+                stop = held[rule["with"]]
+                stop[1] += 1
+                break
+        for tree in cfg["tree"] if stop is None else []:
+            root = tree["root"]
+            if (tree.get("hold") or root in busy) and key.startswith(root + "/") and tree_match(tree, key[len(root) + 1:]):
+                stop = held.setdefault(root, [tree.get("hold"), 0, True])
+                if tree.get("hold"):
+                    stop[0], stop[2] = tree["hold"], True
+                stop[1] += 1
+                break
+        if stop is None:
+            free.append(row)
+    return free, held
+
+
+def failed_checks(cfg: dict) -> dict[str, str]:
+    """{root: why} of the trees whose own ``check`` command fails here: a broken config stays on the source host."""
+    failed = {}
+    for tree in cfg["tree"]:
+        if not tree.get("check"):
+            continue
+        done = subprocess.run(["bash", "-c", tree["check"]], capture_output=True, text=True, timeout=120)
+        if done.returncode != 0:
+            failed[tree["root"]] = f"check failed: {(done.stderr or done.stdout).strip()[-300:]}"
+    return failed
+
+
+# ---- transport -----------------------------------------------------------------------------
+
+def is_local(cfg: dict, host: str) -> bool:
+    return bool(cfg["hosts"][host].get("local"))
+
+
+def run_agent(cfg: dict, host: str, mode: str, arg) -> dict:
+    if is_local(cfg, host):
+        return AGENT_MODES[mode](arg)
+    with open(os.path.realpath(__file__)) as fh:
+        blob = json.dumps({"src": fh.read(), "mode": mode, "arg": arg})
+    proc = subprocess.run(["ssh", *SSH_OPTS, cfg["hosts"][host]["ssh"], f"python3 -c {shlex.quote(BOOT)}"],
+                          input=blob, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr.strip() or f"rc={proc.returncode}")[-200:])
+    return json.loads(proc.stdout)
+
+
+def on_hosts(cfg: dict, hosts: list[str], mode: str, arg_for) -> tuple[dict, dict]:
+    """Run a mode on every box at once: ({host: result}, {host: error})."""
+    good, bad = {}, {}
+    with ThreadPoolExecutor(max(1, len(hosts))) as pool:
+        futures = {h: pool.submit(run_agent, cfg, h, mode, arg_for(h)) for h in hosts}
+        for h, fut in futures.items():
+            try:
+                good[h] = fut.result()
+            except Exception as exc:  # one dead box must not hide the others
+                bad[h] = f"{type(exc).__name__}: {exc}"
+    return good, bad
+
+
+def scan_all(cfg: dict, hosts: list[str]) -> tuple[dict, dict]:
+    return on_hosts(cfg, hosts, "scan", lambda h: host_trees(cfg, h))
+
+
+def push(copies: list[dict], cfg: dict, force: bool = False) -> dict[str, str]:
+    """Copy each row's source file to its targets, one rsync per box and tree. Returns {host: error}."""
+    errors: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="fleet-drift-") as tmp:
+        batches: dict[tuple[str, str], tuple[str, list[str]]] = {}
+        for i, copy in enumerate(copies):
+            key, src = copy["key"], copy["source"]
+            staged = os.path.expanduser(path_on(cfg, src, key))
+            if not is_local(cfg, src):
+                remote = path_on(cfg, src, key).removeprefix("~/")
+                staged = os.path.join(tmp, f"src-{i}")
+                got = subprocess.run(["rsync", "-t", "-p", "-L", "-s", f"{cfg['hosts'][src]['ssh']}:{remote}", staged],
+                                     capture_output=True, text=True)
+                if got.returncode != 0:
+                    errors[src] = got.stderr.strip()[-200:]
+                    continue
+            for host in copy["targets"]:
+                rel = key[len(tree_for(cfg, host, key)["root"]) + 1:]
+                base = path_on(cfg, host, key)[:-len(rel)]  # with its slash, so a linked root is followed
+                stage, rels = batches.setdefault((host, base), (os.path.join(tmp, f"out-{len(batches)}"), []))
+                os.makedirs(os.path.dirname(os.path.join(stage, rel)), exist_ok=True)
+                shutil.copy2(staged, os.path.join(stage, rel))
+                rels.append(rel)
+        for (host, base), (stage, rels) in batches.items():
+            dest = os.path.expanduser(base) if is_local(cfg, host) else \
+                f"{cfg['hosts'][host]['ssh']}:{base.removeprefix('~/')}"
+            # -I: same size and time but another md5 must still be copied. --update: a copy that
+            # became newer since the scan is left alone. --no-implied-dirs: parent dirs keep their mode.
+            guard = ["--backup", f"--suffix=.bak-{time.strftime('%Y%m%d')}-drift"] if force else ["--update"]
+            done = subprocess.run(["rsync", "-t", "-p", "-I", "--no-implied-dirs", "--mkpath", *guard,
+                                   "--files-from=-", stage + "/", dest],
+                                  input="\n".join(rels) + "\n", capture_output=True, text=True)
+            if done.returncode != 0:
+                errors[host] = errors.get(host, "") + done.stderr.strip()[-200:]
+    return errors
+
+
+# ---- toolchain -----------------------------------------------------------------------------
+
+def tool_versions(tools: list[str]) -> dict[str, str]:
+    home = os.path.expanduser("~")
+    env = {**os.environ, "RUSTUP_AUTO_INSTALL": "0",
+           "PATH": f"{home}/bin:{home}/.local/bin:{home}/.cargo/bin:" + os.environ.get("PATH", "/usr/bin:/bin")}
+    out = {}
+    for tool in tools:
+        path = shutil.which(tool, path=env["PATH"])
+        if not path:
+            out[tool] = "missing"
+            continue
+        try:
+            got = subprocess.run([path, "--version"], cwd=home, env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=30)
+            text = re.sub(r"\([^)]*\)", "", (got.stdout or got.stderr).split("\n")[0])
+            found = re.search(r"\d+(?:\.\d+)+\S*", text)
+            out[tool] = found.group(0) if got.returncode == 0 and found else f"broken rc={got.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            out[tool] = f"broken {type(exc).__name__}"
+    return out
+
+
+def tool_rows(versions: dict[str, dict[str, str]], cfg: dict) -> list[dict]:
+    """One row per tool: version per box, the boxes that differ from the source host, and intended ones."""
+    rows = []
+    src = source_host(cfg)
+    ref = src if src in versions else next(iter(versions), None)
+    for tool in cfg["toolchain"]["tools"]:
+        by = {h: v.get(tool, "missing") for h, v in versions.items()}
+        why = {h: a["reason"] for a in cfg["toolchain"].get("allow", []) if a["tool"] == tool for h in a["hosts"]}
+        off = [h for h in by if by[h] != by[ref]]
+        rows.append({"tool": tool, "versions": by, "mismatch": [h for h in off if h not in why],
+                     "allowed": {h: why[h] for h in off if h in why}})
+    return rows
+
+
+# ---- sweep: facts --------------------------------------------------------------------------
+
+JOB_DIR = re.compile(r"^\d{8}-\d{6}-(?P<worker>[A-Za-z0-9._-]+)-[0-9a-f]{8}(\.git)?$")
+RUN_DIR = re.compile(r"^(probe-)?\d{8}-\d{6}$")
+BACKUP = re.compile(r"^.+\.bak-(?P<day>20\d{6})(?!\d)")
+
+
+def proc_start(pid: int) -> float | None:
+    """Epoch start time of a live process, None when it is gone."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            fields = fh.read().rpartition(")")[2].split()
+        if fields[0] == "Z":
+            return None
+        with open("/proc/stat") as fh:
+            boot = next(int(ln.split()[1]) for ln in fh if ln.startswith("btime"))
+        return boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def live_swarms() -> list[dict]:
+    """Running swarm commands on this box: pid, start, and every dir their job list names."""
+    out = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline") as fh:
+                argv = fh.read().split("\0")[:-1]
+            if not any(os.path.basename(a) in ("swarm", "swarm.py") for a in argv[:3]):
+                continue
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            continue
+        start = proc_start(int(pid))
+        if start is None:
+            continue
+        dirs, batch = [cwd], None
+        for i, a in enumerate(argv):
+            flag, eq, value = a.partition("=")
+            value = value if eq else (argv[i + 1] if i + 1 < len(argv) else "")
+            if flag in ("-C", "--dir"):
+                dirs.append(os.path.join(cwd, os.path.expanduser(value)))
+            elif flag == "--batch":
+                batch = os.path.join(cwd, os.path.expanduser(value))
+        if batch:
+            if not os.path.isfile(batch):
+                raise ValueError(f"live swarm {pid}: its job list cannot be read")
+            with open(batch) as fh:
+                rows = [json.loads(ln) for ln in fh if ln.strip()]
+            dirs += [os.path.join(cwd, os.path.expanduser(r["dir"])) for r in rows if r.get("dir")]
+        out.append({"pid": int(pid), "start": start, "dirs": [os.path.realpath(d) for d in dirs]})
+    return out
+
+
+def read_journal(text: str, start_of=proc_start) -> list[dict]:
+    """Jobs from the swarm journal, state running or ended. Raises on a line it cannot read.
+
+    No end row: running while the recorded pid is the same process, else the job died."""
+    jobs: dict[str, dict] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        job = jobs.setdefault(row["job"], {**row, "end": None, "state": "started"})
+        if row["event"] == "end":
+            job.update(end=row["end"], state="ended")
+    for job in jobs.values():
+        if job["state"] == "started":
+            born = start_of(job["pid"])
+            job["state"] = "running" if born is not None and born <= job["start"] + 5 else "ended"
+    return list(jobs.values())
+
+
+def agent_journal(arg: dict) -> dict:
+    """This controller's jobs and live swarm commands. No journal file = swarm never ran here."""
+    import socket
+    path = os.path.expanduser(arg["journal"])
+    text = ""
+    if os.path.exists(path):
+        with open(path) as fh:
+            text = fh.read()
+    keep = ("job", "ref", "worker", "host", "cwd", "start", "end", "state")
+    jobs = [{k: j.get(k) for k in keep} for j in read_journal(text)]
+    for j in jobs:
+        j["host"] = arg["host"] if j["host"] == socket.gethostname() else j["host"]
+        j["controller"] = arg["host"]
+        j["cwd"] = os.path.realpath(j["cwd"])
+    return {"jobs": jobs, "live": [{**s, "controller": arg["host"]} for s in live_swarms()]}
+
+
+def tree_stat(path: str, stop_after: float) -> tuple[float, int]:
+    """(newest change, bytes) of a file or tree. Stops early at anything newer than stop_after.
+
+    Uses ctime too: rsync -t gives a fresh copy old mtimes."""
+    newest, size = 0.0, 0
+
+    def add(p: str) -> bool:
+        nonlocal newest, size
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        newest = max(newest, st.st_mtime, st.st_ctime)
+        size += st.st_blocks * 512
+        return newest > stop_after
+
+    if add(path) or not os.path.isdir(path) or os.path.islink(path):
+        return newest, size
+    for d, dirs, files in os.walk(path):
+        for name in dirs + files:
+            if add(os.path.join(d, name)):
+                return newest, size
+    return newest, size
+
+
+def proc_paths() -> list[str]:
+    """Every path our live processes hold: cwd, exe, open files, and their command lines."""
+    out, me, skip = [], os.getpid(), set()
+    while me > 1:  # this process and its parents
+        skip.add(me)
+        try:
+            with open(f"/proc/{me}/stat") as fh:
+                me = int(fh.read().rpartition(")")[2].split()[1])
+        except (OSError, ValueError):
+            break
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if int(pid) in skip:
+            continue
+        base = f"/proc/{pid}"
+        links = [f"{base}/cwd", f"{base}/exe"]
+        try:
+            links += [f"{base}/fd/{n}" for n in os.listdir(f"{base}/fd")]
+        except OSError:
+            pass
+        for link in links:
+            try:
+                out.append(os.readlink(link))
+            except OSError:
+                pass
+        try:
+            with open(f"{base}/cmdline", errors="replace") as fh:
+                out.append(fh.read().replace("\0", " "))
+        except OSError:
+            pass
+    return out
+
+
+def in_use(path: str, held: list[str]) -> bool:
+    pat = re.compile(re.escape(path) + r"(?![A-Za-z0-9_.-])")
+    return any(pat.search(h) for h in held)
+
+
+# ---- sweep: rules. Each returns "" to delete or the reason to keep. ------------------------
+
+def untouchable(path: str) -> str:
+    parts = path.split("/")
+    if "queue" in parts or "done" in parts or "ledger" in parts[-1].lower():
+        return "queue, done and ledger files are never touched"
+    return ""
+
+
+def keep_job_dir(name: str, newest: float, now: float, hours: float, running: list[dict]) -> str:
+    m = JOB_DIR.match(name)
+    if not m:
+        return "not a swarm job dir"
+    for job in running:
+        same = re.sub(r"[^A-Za-z0-9._-]", "_", job["worker"]) == m["worker"]
+        if same and newest >= job["start"] - 60:
+            return f"running job {job['ref'] or job['job']}"
+    return "" if now - newest > hours * 3600 else f"younger than {hours:g}h"
+
+
+def keep_tmp_build(name: str, newest: float, now: float, hours: float, running: list[dict], names: list[str]) -> str:
+    if name not in names:
+        return "not a swarm build dir"
+    if running:
+        return f"{len(running)} swarm job(s) running on this box"
+    return "" if now - newest > hours * 3600 else f"younger than {hours:g}h"
+
+
+def keep_run(name: str, newest: float, now: float, hours: float, live: list[dict]) -> str:
+    if not RUN_DIR.match(name):
+        return "not a swarm run dir"
+    if any(newest >= s["start"] - 5 for s in live):
+        return "a live swarm command may own it"
+    return "" if now - newest > hours * 3600 else f"younger than {hours:g}h"
+
+
+def keep_backup(name: str, mtime: float, now: float, hours: float) -> str:
+    """Age counts from the END of the day in the name, or the file's own time when later."""
+    m = BACKUP.match(name)
+    if not m:
+        return "not a dated backup"
+    try:
+        made = time.mktime(time.strptime(m["day"], "%Y%m%d")) + DAY
+    except ValueError:
+        return "no valid date in the name"
+    return "" if now - max(made, mtime) > hours * 3600 else f"younger than {hours:g}h"
+
+
+def keep_worktree(path: str, facts: dict, jobs: list[dict], live: list[dict], now: float, hours: float) -> str:
+    """facts: registered, locked, dirty, patch_saved, reachable, newest."""
+    def inside(p: str) -> bool:
+        return p == path or p.startswith(path + "/")
+    mine = [j for j in jobs if inside(j["cwd"])]
+    if any(j["state"] == "running" for j in mine):
+        return "running job"
+    if any(inside(d) for s in live for d in s["dirs"]):
+        return "named by a live swarm batch"
+    if not mine:
+        return "no job in the journal"
+    if not facts["registered"]:
+        return "not a linked git worktree"
+    if facts["locked"]:
+        return "locked worktree"
+    if facts["dirty"] and not facts["patch_saved"]:
+        return "uncommitted changes with no matching saved patch"
+    if not facts["reachable"]:
+        return "has a commit no branch holds"
+    last = max([facts["newest"], *(j["end"] or j["start"] for j in mine)])
+    return "" if now - last > hours * 3600 else f"younger than {hours:g}h"
+
+
+# ---- sweep: on the box ---------------------------------------------------------------------
+
+def _git(path: str, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "--no-optional-locks", "-C", path, *args], capture_output=True, text=True,
+                          env={**os.environ, **(env or {})}, stdin=subprocess.DEVNULL)
+
+
+def patch_saved(path: str, patches: list[str], pathspec: list[str]) -> bool:
+    """True when HEAD + one saved patch is exactly this worktree. Writes only to a temp dir."""
+    common = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    if not common:
+        return False
+    with tempfile.TemporaryDirectory(prefix="fleet-sweep-") as tmp:
+        os.mkdir(f"{tmp}/objects")
+
+        def tree(index: str, *step: str) -> str:
+            env = {"GIT_INDEX_FILE": f"{tmp}/{index}", "GIT_OBJECT_DIRECTORY": f"{tmp}/objects",
+                   "GIT_ALTERNATE_OBJECT_DIRECTORIES": f"{common}/objects"}
+            if _git(path, "read-tree", "HEAD", env=env).returncode or _git(path, *step, env=env).returncode:
+                return ""
+            return _git(path, "write-tree", env=env).stdout.strip()
+
+        now = tree("now", "add", "-A", "--", *pathspec)
+        return bool(now) and any(tree(f"p{i}", "apply", "--cached", "--whitespace=nowarn", p) == now
+                                 for i, p in enumerate(patches))
+
+
+def worktree_facts(path: str, cls: dict) -> dict:
+    facts = {"registered": False, "locked": False, "dirty": True, "patch_saved": False, "reachable": False,
+             "newest": 0.0}
+    if not os.path.isfile(f"{path}/.git"):
+        return facts
+    listing = _git(path, "worktree", "list", "--porcelain").stdout
+    block = next((b for b in listing.split("\n\n") if b.split("\n")[0] == f"worktree {path}"), "")
+    if not block or listing.startswith(f"worktree {path}\n"):
+        return facts
+    pathspec = [".", *(f":(exclude,top){d}" for d in cls.get("build_dirs", []))]
+    status = _git(path, "status", "--porcelain", "--", *pathspec)
+    facts.update(registered=True, locked=bool(re.search(r"^locked", block, re.M)),
+                 dirty=status.returncode != 0 or bool(status.stdout.strip()),
+                 reachable=bool(_git(path, "for-each-ref", "--count=1", "--contains", "HEAD").stdout.strip()))
+    if facts["dirty"]:
+        saved = [os.path.join(d, f) for d, _, fs in os.walk(os.path.expanduser(cls["patches"]))
+                 for f in fs if f.endswith(".patch")]
+        facts["patch_saved"] = patch_saved(path, saved, pathspec)
+    return facts
+
+
+def sweep_local(arg: dict) -> dict:
+    """List what may go on this box. With arg["approve"], also delete those, each one checked again."""
+    now = time.time()
+    jobs, live, uid = arg["jobs"], arg["live"], os.getuid()
+    running = [j for j in jobs if j["state"] == "running" and j["host"] == arg["host"]]
+    own_live = [s for s in live if s["controller"] == arg["host"]]
+    held = proc_paths()
+    items, kept = [], []
+    for cls_name, cls in arg["classes"].items():
+        hours = cls["hours"]
+        cutoff = now - hours * 3600
+        for root in cls.get("roots") or [cls["root"]]:
+            base = os.path.realpath(os.path.expanduser(root))
+            if not os.path.isdir(base):
+                continue
+            for name in sorted(os.listdir(base)):
+                path = os.path.join(base, name)
+                want_file = cls_name == "backups"
+                if cls_name == "job_dirs" and not JOB_DIR.match(name) or \
+                        cls_name == "tmp_builds" and name not in cls["names"] or \
+                        cls_name == "runs" and not RUN_DIR.match(name) or \
+                        want_file and not BACKUP.match(name):
+                    continue  # outside every class: not even listed
+                st = os.lstat(path)
+                newest = size = 0
+                if os.path.islink(path) or st.st_uid != uid or os.path.isfile(path) != want_file:
+                    why = "a link, another user's, or the wrong kind"
+                elif untouchable(path):
+                    why = untouchable(path)
+                elif in_use(path, held):
+                    why = "in use by a live process"
+                elif cls_name == "worktrees":
+                    facts = worktree_facts(path, cls)
+                    why = keep_worktree(path, facts, jobs, live, now, hours)
+                    if not why:  # the full walk only for what would otherwise go
+                        facts["newest"], size = tree_stat(path, cutoff)
+                        newest = facts["newest"]
+                        why = keep_worktree(path, facts, jobs, live, now, hours)
+                elif want_file:
+                    newest, size = st.st_mtime, st.st_blocks * 512
+                    why = keep_backup(name, newest, now, hours)
+                else:
+                    newest, size = tree_stat(path, cutoff)
+                    why = (keep_job_dir(name, newest, now, hours, running) if cls_name == "job_dirs" else
+                           keep_tmp_build(name, newest, now, hours, running, cls["names"]) if cls_name == "tmp_builds"
+                           else keep_run(name, newest, now, hours, own_live))
+                if why:
+                    kept.append({"class": cls_name, "path": path, "why": why})
+                else:
+                    items.append({"class": cls_name, "path": path, "bytes": size,
+                                  "age_h": round((now - newest) / 3600, 1)})
+    approve = arg.get("approve")
+    if approve is not None:
+        for item in items:
+            if item["path"] in approve:
+                item["error"] = remove(item)
+                item["deleted"] = not os.path.lexists(item["path"])
+    return {"items": items, "kept": kept}
+
+
+def remove(item: dict) -> str:
+    path = item["path"]
+    try:
+        if item["class"] == "worktrees":
+            # --force: git refuses build output and changes; both were cleared by keep_worktree.
+            common = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+            done = _git(common, "worktree", "remove", "--force", path)
+            return done.stderr.strip()[-200:] if done.returncode else ""
+        if item["class"] == "backups":
+            os.unlink(path)
+        else:
+            shutil.rmtree(path)
+        return ""
+    except OSError as exc:
+        return str(exc)
+
+
+def floor_shas(arg: dict) -> dict[str, str]:
+    """Read short refs/heads/<branch> SHAs for each contest repo across all of this host's floor roots."""
+    branch = arg.get("branch", "floor")
+    roots = [os.path.expanduser(r) for r in arg.get("roots", ["~/bench-floor"])]
+    out: dict[str, str] = {}
+    for repo in arg.get("repos", []):
+        seen: list[str] = []
+        for root in roots:
+            wt = os.path.join(root, repo, "wt", "base")
+            if os.path.isdir(wt):
+                proc = subprocess.run(
+                    ["git", "-C", wt, "rev-parse", "--short=12", f"refs/heads/{branch}"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                sha = proc.stdout.strip() if proc.returncode == 0 else "NO_FLOOR"
+                if sha not in seen:
+                    seen.append(sha)
+        out[repo] = "/".join(seen) if seen else "MISSING"
+    return out
+
+
+def floor_rows(got: dict[str, dict[str, str]], cfg: dict) -> list[dict]:
+    """Compare each box's refs/heads/<branch> SHA against the source host."""
+    src = source_host(cfg)
+    fcfg = cfg.get("floors") or {}
+    repos = fcfg.get("repos", [])
+    optional = fcfg.get("optional") or {}
+    ref = got.get(src) or {}
+    rows = []
+    for repo in repos:
+        want = ref.get(repo, "MISSING")
+        shas = {h: (got.get(h) or {}).get(repo, "MISSING") for h in got}
+        mismatch = []
+        for h, sha in shas.items():
+            if h == src or sha == want:
+                continue
+            if sha == "MISSING" and repo in optional.get(h, []):
+                continue
+            mismatch.append(h)
+        rows.append({"repo": repo, "source_host": src, "ref": want, "shas": shas, "mismatch": mismatch})
+    return rows
+
+
+def print_floors(rows: list[dict]) -> None:
+    hosts = list(rows[0]["shas"]) if rows else []
+    print(f"{'repo':<19}" + "".join(f"{h:<15}" for h in hosts))
+    for r in rows:
+        print(f"{r['repo']:<19}" + "".join(
+            f"{r['shas'][h] + ('*' if h in r['mismatch'] else ''):<15}" for h in hosts))
+    for r in rows:
+        if r["mismatch"]:
+            print(f"FLOOR DRIFT {r['repo']} ({r['source_host']}={r['ref']}): " + ", ".join(
+                f"{h}={r['shas'][h]}" for h in r["mismatch"]))
+
+
+# ---- repo clones ----------------------------------------------------------------------------
+
+def pull_repo(arg: dict) -> dict:
+    """Bring this box's clone to commit arg["sha"], fast-forward only. {"head": ..., "why": problem or ""}"""
+    path, sha = os.path.expanduser(arg["path"]), arg["sha"]
+    if not os.path.exists(os.path.join(path, ".git")):
+        return {"head": "", "why": "no clone here"}
+    head = git(path, "rev-parse", "HEAD").stdout.strip()
+    if head == sha or arg.get("check"):
+        return {"head": head, "why": "" if head == sha else "behind"}
+    on = git(path, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    if on != arg["branch"]:
+        return {"head": head, "why": f"on branch {on or '(none)'}, not {arg['branch']}"}
+    # By URL, so a box without a GitHub key can read a public repo and its own remote stays as it is.
+    got = git(path, "fetch", "-q", arg["url"], arg["branch"])
+    if got.returncode != 0:
+        return {"head": head, "why": "fetch failed: " + got.stderr.strip()[-150:]}
+    if git(path, "merge-base", "--is-ancestor", head, sha).returncode != 0:
+        return {"head": head, "why": "has commits of its own, or the new commit is not on the server"}
+    # A file push may have brought the new files already: then only HEAD has to move.
+    with tempfile.TemporaryDirectory(prefix="fleet-drift-") as tmp:
+        index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        git(path, "read-tree", sha, env=index)
+        git(path, "update-index", "-q", "--refresh", env=index)
+        same = git(path, "diff-files", "--quiet", env=index).returncode == 0
+    if same:
+        done = git(path, "reset", "-q", sha)
+    elif why := uncommitted(path):
+        return {"head": head, "why": why}
+    else:
+        done = git(path, "merge", "-q", "--ff-only", sha)
+    return {"head": git(path, "rev-parse", "HEAD").stdout.strip(), "moved": done.returncode == 0,
+            "why": (done.stderr.strip()[-150:] or "git failed") if done.returncode else ""}
+
+
+def source_commit(repo: dict) -> tuple[str, str, str]:
+    """(commit, branch, why it must not go out) of the source host's own clone."""
+    path = os.path.expanduser(repo["path"])
+    if not os.path.exists(os.path.join(path, ".git")):
+        return "", "", "no clone on source host"
+    sha = git(path, "rev-parse", "HEAD").stdout.strip()
+    branch = git(path, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    pushed = git(path, "branch", "-r", "--contains", "HEAD").stdout.strip()
+    return sha, branch, uncommitted(path) or ("" if pushed and branch else "HEAD is not pushed yet")
+
+
+def sync_repos(cfg: dict, hosts: list[str], heads: dict, ask: set[str], check: bool) -> tuple[list, dict, dict, dict]:
+    """(moved [(path, sha, host)], {path: why held}, {(path, host): problem}, {host: error}). Updates heads."""
+    moved, held, wrong, bad = [], {}, {}, {}
+    for repo in cfg.get("repo", []):
+        path = repo["path"]
+        sha, branch, why = source_commit(repo)
+        if why:
+            held[path] = why
+            continue
+        known = heads.setdefault(path, {})
+        todo = [h for h in repo["hosts"] if h in hosts and h not in bad and (h in ask or known.get(h) != sha)]
+        got, err = on_hosts(cfg, todo, "pull", lambda h: {"path": path, "url": repo["url"], "sha": sha,
+                                                         "branch": branch, "check": check})
+        bad.update(err)
+        for host, res in got.items():
+            if res["why"]:
+                wrong[path, host] = res["why"]
+            elif res.get("moved"):
+                moved.append((path, sha, host))
+            known[host] = res["head"]
+    return moved, held, wrong, bad
+
+
+AGENT_MODES = {"scan": scan_local, "pull": pull_repo, "toolchain": tool_versions, "journal": agent_journal,
+               "sweep": sweep_local, "floors": floor_shas}
+
+
+def agent_main(mode: str, arg) -> None:
+    os.nice(10)
+    print(json.dumps(AGENT_MODES[mode](arg)))
+
+
+# ---- sweep: controller ---------------------------------------------------------------------
+
+SWEEP_CLASSES = ("job_dirs", "tmp_builds", "runs", "backups", "worktrees")
+
+
+def sweep_args(cfg: dict, hosts: list[str], journals: dict, bad: dict) -> tuple[dict, list[str]]:
+    """({host: input for sweep_local}, notes). Fail closed: no journal, only backups are swept."""
+    jobs = [j for r in journals.values() for j in r["jobs"]]
+    live = [s for r in journals.values() for s in r["live"]]
+    notes = [f"{h}: job journal not readable ({e}); only dated backups are looked at" for h, e in bad.items()]
+    out = {}
+    for host in hosts:
+        classes = {n: cfg["sweep"][n] for n in SWEEP_CLASSES
+                   if host in cfg["sweep"].get(n, {}).get("hosts", []) and (n == "backups" or not bad)}
+        if classes:
+            out[host] = {"host": host, "classes": classes, "jobs": jobs, "live": live}
+    return out, notes
+
+
+def sweep(cfg: dict, hosts: list[str], apply: bool = False, as_json: bool = False,
+          verbose: bool = False) -> int:
+    def journals():
+        # Always every controller, whatever --hosts says: any of them may own a job on the box.
+        return on_hosts(cfg, cfg["sweep"]["controllers"], "journal",
+                        lambda h: {"host": h, "journal": cfg["sweep"]["journal"]})
+    args, notes = sweep_args(cfg, hosts, *journals())
+    plan, bad = on_hosts(cfg, list(args), "sweep", args.get)
+    if as_json and not apply:
+        print(json.dumps({"plan": plan, "errors": bad, "notes": notes}, indent=1))
+        return 2 if bad or notes else 0
+    for note in notes:
+        print(f"NOTE {note}")
+    for host, res in plan.items():
+        total = sum(i["bytes"] for i in res["items"])
+        print(f"{host}: {'will' if apply else 'would'} delete {len(res['items'])} ({total / 1e6:.1f} MB), "
+              f"keep {len(res['kept'])}")
+        for i in res["items"]:
+            print(f"  delete {i['class']:<10} {i['bytes'] / 1e6:8.1f} MB  {i['age_h']:7.1f}h  {i['path']}")
+        young: dict[tuple, int] = {}
+        for k in res["kept"]:
+            if k["why"].startswith("younger") and not verbose:
+                young[k["class"], k["why"]] = young.get((k["class"], k["why"]), 0) + 1
+            else:
+                print(f"  keep   {k['class']:<10} {k['path']}: {k['why']}")
+        for (cls, why), n in young.items():
+            print(f"  keep   {cls:<10} {n} {why}")
+    failed = 0
+    todo = {h: [i["path"] for i in r["items"]] for h, r in plan.items() if r["items"]}
+    if not apply:
+        print("dry run: nothing deleted (add --apply to delete)")
+    elif todo:
+        sys.stdout.flush()
+        fresh, notes = sweep_args(cfg, list(todo), *journals())  # jobs may have started since the list
+        done, worse = on_hosts(cfg, [h for h in todo if h in fresh], "sweep",
+                               lambda h: {**fresh[h], "approve": todo[h]})
+        bad.update(worse)
+        for host in todo:
+            got = {i["path"]: i for i in done.get(host, {}).get("items", [])}
+            gone = [p for p in todo[host] if got.get(p, {}).get("deleted")]
+            print(f"{host}: deleted {len(gone)} of {len(todo[host])}")
+            for p in todo[host]:
+                if p not in gone:
+                    failed += 1
+                    print(f"  not deleted {p}: {got[p]['error'] if p in got else 'no longer qualifies'}")
+    for host, err in bad.items():
+        print(f"{host}: UNREACHABLE or failed: {err}")
+    return 2 if bad or notes else (1 if failed else 0)
+
+
+# ---- ledger and the unattended run ------------------------------------------------------------
+
+LEDGER_VERSION = 1
+
+
+def state_dir(cfg: dict) -> str:
+    path = os.path.expanduser(cfg["auto"]["state"])
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def config_id(cfg: dict) -> str:
+    return hashlib.md5(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def read_ledger(cfg: dict) -> dict | None:
+    """The ledger, or None when it is missing or damaged."""
+    try:
+        with open(os.path.join(state_dir(cfg), "ledger.json")) as fh:
+            led = json.load(fh)
+        return led if led["version"] == LEDGER_VERSION and all(
+            isinstance(led[k], dict) for k in ("source", "boxes", "repos", "problems", "open", "last")) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def write_ledger(cfg: dict, led: dict) -> None:
+    path = os.path.join(state_dir(cfg), "ledger.json")
+    with open(path + ".tmp", "w") as fh:
+        json.dump(led, fh)
+    os.replace(path + ".tmp", path)
+
+
+def log(cfg: dict, *lines: str) -> None:
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    with open(os.path.join(state_dir(cfg), "fleet-drift.log"), "a") as fh:
+        fh.writelines(f"{stamp} {line}\n" for line in lines)
+
+
+def log_push(cfg: dict, want: dict[str, list[str]], wrong: list[str]) -> None:
+    for key, targets in want.items():
+        if good := [h for h in targets if f"{key} on {h}" not in wrong]:
+            log(cfg, f"push {key} -> {','.join(good)}")
+
+
+def not_in_sync(want: dict[str, list[str]], scans: dict, rows: list[dict]) -> list[str]:
+    """After a push: "key on host" for every copy that did not read back equal."""
+    left = {r["key"]: r for r in rows}
+    return [f"{k} on {h}" for k, ts in want.items() for h in ts
+            if h not in scans or k in left and left[k]["md5"].get(h) != left[k]["md5"][left[k]["source"]]]
+
+
+def tell(cfg: dict, text: str) -> bool:
+    """Send a desktop notification and optional configured notify command."""
+    try:
+        subprocess.run(["notify-send", "-u", "normal", "Fleet sync", text], capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        cmd = [os.path.expanduser(x) for x in cfg["auto"]["notify"]]
+        return subprocess.run([*cmd, text], capture_output=True, timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def note_problems(cfg: dict, old: dict, current: dict[str, str], now: float) -> dict:
+    """Carry each open problem's first date forward; report once what has been open too long."""
+    out = {pid: {"what": what, "since": old.get(pid, {}).get("since", now), "told": old.get(pid, {}).get("told", False)}
+           for pid, what in current.items()}
+    # A nightly run starts a few seconds early or late, so "a day" is counted as 23 hours.
+    late = [p for p in out.values() if not p["told"] and now - p["since"] >= cfg["auto"].get("tell_after_hours", 23) * 3600]
+    if late:
+        shown = [f"- {p['what']}" for p in late[:15]] + ([f"- and {len(late) - 15} more"] if len(late) > 15 else [])
+        if tell(cfg, "Fleet sync, open for more than a day:\n" + "\n".join(shown) + "\nDetails: fleet-drift"):
+            for p in late:
+                p["told"] = True
+    return out
+
+
+def unattended(cfg: dict, hosts: list[str], settle: float, verify: bool = False, now: float | None = None) -> int:
+    """--auto (push what changed since the ledger) and --verify (read every box, copy nothing)."""
+    with open(os.path.join(state_dir(cfg), "lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if verify else fcntl.LOCK_NB))
+        except BlockingIOError:
+            print("fleet-drift: another run holds the lock; nothing done")
+            return 0
+        return locked_run(cfg, hosts, settle, verify, time.time() if now is None else now)
+
+
+def locked_run(cfg: dict, hosts: list[str], settle: float, verify: bool, now: float) -> int:
+    src = source_host(cfg)
+    old = read_ledger(cfg)
+    full = verify or old is None or old.get("config") != config_id(cfg) or \
+        now - old["verified"] >= cfg["auto"].get("verify_days", 8) * DAY
+    led = old or {"version": LEDGER_VERSION, "source": {}, "boxes": {}, "repos": {}, "problems": {}, "open": {},
+                  "last": {}, "verified": 0, "offline": []}
+    others = [h for h in hosts if h != src]
+    ask = set(others) if full else {h for h in others if h in led["offline"] or h not in led["boxes"]}
+
+    repo_hosts = [h for h in dict.fromkeys(h for r in cfg.get("repo", []) for h in r["hosts"]) if h != src]
+    moved, repo_held, repo_wrong, bad = sync_repos(
+        cfg, repo_hosts, led["repos"], set(repo_hosts) if full else ask | set(led["offline"]), verify)
+    ask |= {h for _, _, h in moved if h in others}  # their files just changed
+
+    stats: dict[str, list] = {}
+    src_scan = scan_local(host_trees(cfg, src), None if full else led["source"], stats)
+    got, err = scan_all(cfg, sorted(ask - set(bad)))
+    bad.update(err)
+    scans = {src: src_scan, **{h: got[h] if h in got else led["boxes"][h] for h in others
+                               if h not in bad and (h in got or h in led["boxes"])}}
+    busy = {**unsettled(cfg, src_scan, settle, now), **failed_checks(cfg)}
+    # files copied into a clone that cannot be fast-forwarded yet would only make that clone dirty
+    busy.update((t["root"], repo_held[t["root"]]) for t in cfg["tree"] if t["root"] in repo_held)
+
+    def plan():
+        rows = compare(scans, cfg)
+        free, held = split_held(rows, cfg, busy)
+        return rows, held, *plan_push(free, cfg)
+    rows, held, copies, skipped = plan()
+    want: dict[str, list[str]] = {}
+    wrong: list[str] = []
+    if copies and not verify:
+        # The ledger only says who to ask: read those boxes before anything is overwritten.
+        stale = sorted({h for c in copies for h in c["targets"]} - set(got) - {src})
+        if stale:
+            fresh, err = scan_all(cfg, stale)
+            bad.update(err)
+            scans.update(fresh)
+            for host in err:
+                scans.pop(host, None)
+            rows, held, copies, skipped = plan()
+        want = {c["key"]: c["targets"] for c in copies}
+        if want:
+            failed = push(copies, cfg)
+            bad.update({h: f"copy failed: {e}" for h, e in failed.items()})
+            back, err = scan_all(cfg, sorted({h for ts in want.values() for h in ts}))
+            bad.update(err)
+            scans.update(back)
+            for host in err:
+                scans.pop(host, None)
+            rows, held, _, skipped = plan()
+            wrong = not_in_sync(want, scans, rows)
+            log_push(cfg, want, wrong)
+    for path, sha, host in moved:
+        log(cfg, f"pull {path} {sha[:12]} -> {host}")
+
+    conflicts = [s for s in skipped if "newer copy" in s or "a symlink on" in s]
+    current = {**{f"conflict {s}": s for s in conflicts},
+               **{f"unsynced {w}": f"{w} did not read back equal" for w in wrong},
+               **{f"offline {h}": f"{h} cannot be reached or failed: {e[:150]}" for h, e in bad.items()},
+               **{f"held {root}": f"{root}: {n} files wait, {why}" for root, (why, n, meant) in held.items() if n and not meant},
+               **{f"held {p}": f"{p}: clones wait, {why}" for p, why in repo_held.items()},
+               **{f"clone {p} {h}": f"{p} on {h}: {why}" for (p, h), why in repo_wrong.items()}}
+    behind = {h: 0 for h in scans if h != src}
+    for r in split_held(rows, cfg, {})[0]:
+        for h, md5 in r["md5"].items():
+            if h in behind and md5 != r["md5"][r["source"]] and (md5 or tree_for(cfg, h, r["key"]).get("mirror")):
+                behind[h] += 1
+    pushed = len(want) - len({w.rpartition(" on ")[0] for w in wrong})
+    led.update(source=stats, config=config_id(cfg), offline=sorted(bad), boxes={**led["boxes"], **{h: scans[h] for h in behind}},
+               open={"behind": behind, "conflicts": conflicts, "held": held, "repo_held": repo_held,
+                     "clones": [f"{p} on {h}: {why}" for (p, h), why in repo_wrong.items()]})
+    if full:
+        led["verified"] = now
+    led["last"] = {"at": now, "mode": "verify" if verify else "auto", "pushed": pushed, "pulled": len(moved)}
+    led["problems"] = note_problems(cfg, led["problems"], current, now)
+    write_ledger(cfg, led)
+
+    how = "verify" if verify else "auto, every box read" if full else "auto"
+    done = f"pushed {pushed} files, moved {len(moved)} clones" if want or moved else \
+        f"{len(rows)} files differ" if verify else "no changes"
+    line = f"{how}: {done}" + (f"; open: {len(current)}" if current else "")
+    log(cfg, "run " + line)
+    print(line)
+    for what in current.values():
+        print("  open: " + what)
+    for root, (why, n, _) in held.items():
+        print(f"  held {root}: {why} ({n} files differ)")
+    if verify:
+        print_drift(rows, scans, cfg)
+        return 2 if bad else int(bool(rows))
+    return 0
+
+
+def status_line(cfg: dict, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    led = read_ledger(cfg)
+    if led is None or not led["last"]:
+        return "fleet-drift: no readable ledger yet; the next run reads every box"
+    since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 7 * DAY))
+    try:
+        with open(os.path.join(state_dir(cfg), "fleet-drift.log")) as fh:
+            week = sum(1 for x in fh if x[:19] >= since and x[19:25] == " push ")
+    except OSError:
+        week = 0
+    last, still = led["last"], led["open"]
+    fine = [h for h, n in still["behind"].items() if not n and h not in led["offline"]]
+    behind = [f"{h} ({n})" for h, n in still["behind"].items() if n and h not in led["offline"]]
+    held = [f"{r.rpartition('/')[2]} ({n})" for r, (_, n, meant) in still["held"].items() if n and not meant]
+    held += [os.path.basename(p) + " clones" for p in still["repo_held"]]
+    return (f"fleet-drift: last run {time.strftime('%Y-%m-%d %H:%M', time.localtime(last['at']))}, "
+            f"{last['pushed']} files pushed ({week} in 7 days); in sync: {', '.join(fine) or 'none'}; "
+            f"behind: {', '.join(behind) or 'none'}; offline: {', '.join(led['offline']) or 'none'}; "
+            f"conflicts: {len(still['conflicts'])}; waiting: {', '.join(held) or 'none'}; "
+            f"clones off: {len(still['clones'])}; "
+            f"every box read {time.strftime('%Y-%m-%d', time.localtime(led['verified']))}")
+
+
+# ---- command line --------------------------------------------------------------------------
+
+def print_drift(rows: list[dict], scans: dict, cfg: dict, verbose: bool = False) -> None:
+    hidden = by_design(scans, cfg)
+    print("files: " + " ".join(f"{h}={len(s)}" for h, s in scans.items())
+          + f"; drift {len(rows)}; by design {sum(map(len, hidden.values()))}")
+    for r in rows:
+        tree = tree_for(cfg, r["source"], r["key"]) or {}
+        broken = [h for h, m in r["md5"].items() if m == BROKEN]
+        differ = [h for h, m in r["md5"].items() if m and m != r["md5"][r["source"]] and h not in broken]
+        bits = [f"source {r['source']}"]
+        if differ:
+            bits.append("differs on " + ",".join(h + (" (newer)" if h in r["newer"] else "") for h in differ))
+        if broken:
+            bits.append("broken link on " + ",".join(broken))
+        if r["missing"]:
+            bits.append("missing on " + ",".join(r["missing"]))
+        print(f"  {r['key']}{' (md5 only)' if tree.get('md5_only') else ''}: " + "; ".join(bits))
+    for why, keys in hidden.items() if verbose else ():
+        print(f"by design ({why}): " + ", ".join(keys))
+
+
+def print_toolchain(rows: list[dict]) -> None:
+    hosts = list(rows[0]["versions"]) if rows else []
+    print(f"{'':<9}" + "".join(f"{h:<14}" for h in hosts))
+    for r in rows:
+        print(f"{r['tool']:<9}" + "".join(
+            f"{r['versions'][h] + ('*' if h in r['mismatch'] else ''):<14}" for h in hosts))
+    for r in rows:
+        if r["mismatch"]:
+            print(f"MISMATCH {r['tool']}: {', '.join(r['mismatch'])}")
+        for h, why in r["allowed"].items():
+            print(f"allowed  {r['tool']} on {h}: {why}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", help="default: fleet-drift.toml next to this file")
+    ap.add_argument("--hosts", help="comma list; default: default_hosts in the config")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true", help="name every kept sweep item / every by-design difference")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--push", action="store_true", help="copy source host's files to boxes that differ, read back")
+    mode.add_argument("--toolchain", action="store_true", help="tool versions per box, report only")
+    mode.add_argument("--floors", action="store_true", help="contest refs/heads/floor SHAs per box, report only")
+    mode.add_argument("--sweep", action="store_true", help="list known scratch; deletes only with --apply")
+    mode.add_argument("--auto", action="store_true", help="the nightly run: push what changed since the ledger")
+    mode.add_argument("--verify", action="store_true", help="read every box and refresh the ledger, copy nothing")
+    mode.add_argument("--status", action="store_true", help="one line from the ledger, contacts no box")
+    ap.add_argument("--settle", type=float, metavar="MIN", help="with --push: hold trees changed in the last MIN "
+                    "minutes or with uncommitted changes (--auto always does; default there: [auto] settle)")
+    ap.add_argument("--apply", action="store_true", help="with --sweep: delete what was listed")
+    which = ap.add_mutually_exclusive_group()
+    which.add_argument("--force", action="store_true", help="with --push: overwrite newer copies, keeping a backup")
+    which.add_argument("--newest", action="store_true", help="with --push: the newest copy wins, not source host's")
+    ap.add_argument("paths", nargs="*", help="with --push: also copy these keys/prefixes where they are missing")
+    a = ap.parse_args(argv)
+    if a.apply and not a.sweep:
+        ap.error("--apply goes with --sweep")
+    if (a.force or a.newest or a.paths) and not a.push:
+        ap.error("--force, --newest and paths go with --push")
+    if a.settle is not None and not (a.push or a.auto):
+        ap.error("--settle goes with --push or --auto")
+    os.nice(10)
+    cfg = load_config(a.config)
+    if a.auto or a.verify or a.status:
+        if a.hosts or a.json or "auto" not in cfg:
+            ap.error("--auto, --verify and --status cover every box and need an [auto] section in the config")
+        if a.status:
+            print(status_line(cfg))
+            return 0
+        if platform.node() != cfg["auto"]["source_hostname"]:
+            ap.error(f"runs only on {cfg['auto']['source_hostname']}: every other box would push its own copies")
+        return unattended(cfg, cfg["default_hosts"], cfg["auto"]["settle"] if a.settle is None else a.settle, a.verify)
+    hosts = a.hosts.split(",") if a.hosts else cfg["default_hosts"]
+    unknown = [h for h in hosts if h not in cfg["hosts"]]
+    if unknown:
+        ap.error(f"unknown host {','.join(unknown)}; the config has {','.join(cfg['hosts'])}")
+
+    if a.sweep:
+        return sweep(cfg, hosts, a.apply, a.json, a.verbose)
+    if a.toolchain:
+        got, bad = on_hosts(cfg, hosts, "toolchain", lambda h: cfg["toolchain"]["tools"])
+        rows = tool_rows(got, cfg)
+        print(json.dumps({"rows": rows, "errors": bad}, indent=1)) if a.json else print_toolchain(rows)
+        for h, err in bad.items():
+            print(f"{h}: UNREACHABLE or failed: {err}", file=sys.stderr)
+        return 2 if bad else int(any(r["mismatch"] for r in rows))
+    if a.floors:
+        fcfg = cfg.get("floors") or {}
+        roots_map = fcfg.get("roots") or {}
+        default_roots = roots_map.get("default", ["~/bench-floor"])
+        got, bad = on_hosts(
+            cfg, hosts, "floors",
+            lambda h: {"branch": fcfg.get("branch", "floor"), "repos": fcfg.get("repos", []),
+                       "roots": roots_map.get(h, default_roots)},
+        )
+        rows = floor_rows(got, cfg)
+        print(json.dumps({"rows": rows, "errors": bad}, indent=1)) if a.json else print_floors(rows)
+        for h, err in bad.items():
+            print(f"{h}: UNREACHABLE or failed: {err}", file=sys.stderr)
+        return 2 if bad else int(any(r["mismatch"] for r in rows))
+
+    scans, bad = scan_all(cfg, hosts)
+    rows = compare(scans, cfg) if scans else []
+    if a.push:
+        busy = unsettled(cfg, scans.get(source_host(cfg), {}), a.settle) if a.settle is not None else {}
+        busy.update(failed_checks(cfg))
+        free, held = split_held(rows, cfg, busy)
+        copies, skipped = plan_push(free, cfg, a.paths, a.force, a.newest)
+        want = {c["key"]: c["targets"] for c in copies}
+        out = sys.stderr if a.json else sys.stdout
+        if copies:
+            for host, err in push(copies, cfg, a.force).items():
+                bad[host] = f"copy failed: {err}"
+            scans, late = scan_all(cfg, list(scans))
+            bad.update(late)
+            rows = compare(scans, cfg)
+        wrong = not_in_sync(want, scans, rows)
+        if "auto" in cfg:
+            log_push(cfg, want, wrong)
+        print(f"pushed {len(copies)} files; read back: {sum(map(len, want.values())) - len(wrong)} copies match, "
+              f"{len(wrong)} do not", file=out)
+        for line in [f"NOT IN SYNC {w}" for w in wrong] + [f"skipped {s}" for s in skipped] + [
+                f"held {root}: {why} ({n} files differ)" for root, (why, n, _) in held.items()]:
+            print("  " + line, file=out)
+    if a.json:
+        print(json.dumps(rows, indent=1))
+    else:
+        print_drift(rows, scans, cfg, a.verbose)
+    for h, err in bad.items():
+        print(f"{h}: UNREACHABLE or failed: {err}", file=sys.stderr if a.json else sys.stdout)
+    return 2 if bad else int(bool(rows))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

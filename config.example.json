@@ -14,7 +14,12 @@
         "host": "workstation",
         "kind": "asset",
         "path": "/srv/shared-assets",
-        "tags": ["luts", "sfx", "overlays", "media"],
+        "tags": [
+          "luts",
+          "sfx",
+          "overlays",
+          "media"
+        ],
         "desc": "Shared LUTs, SFX, and video overlays."
       }
     ],
@@ -28,8 +33,15 @@
       }
     ],
     "skip_dirs": [
-      "node_modules", ".git", "__pycache__", "shared-assets",
-      "_archive", "_staging", "_tmp", "venv", ".venv"
+      "node_modules",
+      ".git",
+      "__pycache__",
+      "shared-assets",
+      "_archive",
+      "_staging",
+      "_tmp",
+      "venv",
+      ".venv"
     ],
     "max_manifest_bytes": 24576,
     "ssh_timeout_sec": 2,
@@ -38,12 +50,36 @@
   },
   "tools": {
     "sources": [
-      {"path": "~/bin", "mode": "bin"},
-      {"path": "~/scripts", "mode": "scripts"},
-      {"path": "~/.local/bin", "mode": "localbin"}
+      {
+        "path": "~/bin",
+        "mode": "bin"
+      },
+      {
+        "path": "~/scripts",
+        "mode": "scripts"
+      },
+      {
+        "path": "~/.local/bin",
+        "mode": "localbin"
+      }
     ],
     "mcp_servers_dir": "~/mcp-servers",
     "docs": [],
     "overrides_file": "~/.config/bag-of-tricks/overrides.json"
+  },
+  "fleet": {
+    "timing_locks": [
+      "~/bench-floor/.floor-referee.lock"
+    ],
+    "timing_units": [
+      "bench-drain-referees.service"
+    ],
+    "timing_loops": [
+      "drain-referees.sh"
+    ],
+    "timing_tools": [
+      "bench_floor",
+      "bench-floor"
+    ]
   }
 }

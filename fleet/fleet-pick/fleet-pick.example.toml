@@ -1,0 +1,100 @@
+# Example policy for fleet-pick (copy to fleet-pick.toml and adjust for your machines).
+manifest = "manifest.example.toml"
+
+[probe]
+connect_sec = 5
+total_sec = 15
+
+[reserve]
+fresh_sec = 60
+
+[timing]
+locks = ["/srv/bench-floor/.floor-referee.lock", "~/bench-floor/.floor-referee.lock"]
+drain_unit = "bench-drain-referees.service"
+floor_units = ["bench-drain-referees.service", "bench-canary-referee.service"]
+tools = ["bench_floor", "bench-floor"]
+floor_dirs = ["~/bench-floor", "/srv/bench-floor"]
+
+[box.hub]           # 16 threads; primary desktop + timing referee host
+ssh = "hub-lan"
+speed = 1.0
+share = 0.2
+load_ceiling = 4.5
+max_builds = 0
+gpu = true
+never = { test = "full test suites run on worker boxes, keeping primary desktop quiet" }
+
+[box.studio]        # 4 fast threads, 32 GB RAM
+speed = 0.95
+load_ceiling = 6.0
+max_builds = 2
+gpu = true
+
+[box.builder-a]     # 8 threads, AVX2
+speed = 0.65
+load_ceiling = 7.2
+max_builds = 1
+
+[box.builder-b]     # 8 threads, older CPU without AVX2
+speed = 0.45
+load_ceiling = 6.5
+max_builds = 1
+
+[box.worker-mini]   # 4 threads, dedicated background workload
+speed = 0.5
+share = 0.5
+max_builds = 1
+slow_link = true
+
+[box.road-laptop]   # 4 threads, WSL/mobile laptop without build toolchains
+hostname = "ROAD-LAPTOP-01"
+speed = 0.35
+share = 0.5
+max_builds = 0
+slow_link = true
+never = { test = "no pytest or compiler toolchains installed" }
+
+[box_default]
+speed = 0.5
+share = 0.5
+max_builds = 1
+
+[kind.test]
+cores = 2
+ram_gb = 2
+disk_gb = 3
+hdd = 0.9
+slow_link = 0.5
+ceiling = true
+
+[kind.build]
+cores = 4
+ram_gb = 4
+disk_gb = 10
+hdd = 0.9
+slow_link = 0.5
+moves_files = true
+build = true
+ceiling = true
+
+[kind.bench-prep]
+cores = 2
+ram_gb = 3
+disk_gb = 10
+hdd = 0.9
+slow_link = 0.5
+moves_files = true
+build = true
+ceiling = true
+
+[kind.light]
+cores = 1
+ram_gb = 0.5
+disk_gb = 1
+hdd = 1.0
+slow_link = 0.8
+
+[sync]
+exclude = [".git", "target/", "node_modules/", "__pycache__/", ".pytest_cache/", ".venv/", "venv/",
+           "/build/", "/dist/", "build-*/", "cmake-build-*/", ".env", ".netrc", "id_rsa*", "id_ed25519*",
+           "*credentials*.json"]

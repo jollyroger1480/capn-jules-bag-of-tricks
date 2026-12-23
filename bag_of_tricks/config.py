@@ -49,6 +49,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_age_sec": 86400,
         "overrides_file": str(CONFIG_DIR / "overrides.json"),
     },
+    "fleet": {
+        "timing_locks": [],
+        "timing_units": [],
+        "timing_loops": [],
+        "timing_tools": [],
+    },
 }
 
 

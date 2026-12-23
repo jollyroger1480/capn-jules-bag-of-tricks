@@ -207,6 +207,12 @@ Each `bag` command appends one line to `usage.jsonl` in the cache folder: time, 
 
 The caller comes from environment variables that agents set, such as `CLAUDECODE`. Set `BAG_CALLER=name` to choose it yourself, or `BAG_NO_STATS=1` to turn the counter off.
 
+## Multi-Host Fleet Tools (`bag fleet`, `fleet-drift`, `fleet-pick`)
+
+- **`bag fleet status` / `bag fleet pick` / `bag fleet sync`:** Parallel SSH probe, timing-aware host picker, and `--dry-run`-first `rsync` distributor. Configure `fleet.timing_locks`, `fleet.timing_units`, `fleet.timing_loops`, and `fleet.timing_tools` in `~/.config/bag-of-tricks/config.json` so `bag fleet pick` never disturbs a machine holding an exclusive benchmark lock (exiting `75` / `EX_TEMPFAIL` when every awake host is timing, while keeping idle canary hosts eligible).
+- **`fleet/fleet-drift` (`fleet/fleet-drift.example.toml`):** Full manifest-driven fleet file sync with MD5 read-back verification, newer-file conflict protection, git dirty/recent-edit settle guards, nightly incremental ledger (`--auto` / `--verify` / `--status`), toolchain version comparison (`--toolchain`), and aged scratch cleanup (`--sweep`).
+- **`fleet/fleet-pick/fleet_pick.py` (`fleet/fleet-pick/fleet-pick.example.toml`):** Policy-based host ranker and isolated remote job runner (`fleet_pick.py run --kind test --sync . -- pytest -q`) that reserves slots locally, takes a shared `LOCK_SH` on benchmark lock files so timing never starts mid-job, streams output, and reaps orphan subprocesses + scratch trees on exit or disconnect.
+
 ## Tests
 
 ```bash

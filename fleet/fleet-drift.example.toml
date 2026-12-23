@@ -1,0 +1,147 @@
+# Example fleet-drift configuration (copy to fleet-drift.toml and customize your hosts and trees).
+source_host = "hub"
+default_hosts = ["hub", "studio", "worker-mini", "builder-a", "builder-b", "road-laptop"]
+
+never = ["secret", "private", "token", "credential", "id_rsa", "id_ed25519", ".bak-", ".pre-"]
+never_files = [".env", "*.env", "*.key", "*.pem", "auth.json", "*credentials*.json", "*.swp"]
+
+[hosts.hub]
+local = true
+
+[hosts.studio]
+ssh = "studio"
+
+[hosts.worker-mini]
+ssh = "worker-mini"
+
+[hosts.builder-a]
+ssh = "builder-a"
+
+[hosts.builder-b]
+ssh = "builder-b"
+
+[hosts.road-laptop]
+ssh = "road-laptop"
+
+[auto]
+source_host = "hub"
+source_hostname = "hub-workstation"
+state = "~/.local/state/fleet-drift"
+settle = 15
+verify_days = 7
+tell_after_hours = 23
+notify = ["notify-send", "Fleet sync"]
+
+[[repo]]
+path = "~/capn-jules-bag-of-tricks"
+url = "git@example.invalid:org/capn-jules-bag-of-tricks.git"
+branch = "main"
+hosts = ["studio", "worker-mini", "builder-a", "builder-b"]
+
+[[tree]]
+root = "~/capn-jules-bag-of-tricks"
+hosts = ["hub", "studio", "worker-mini", "builder-a", "builder-b", "road-laptop"]
+recursive = true
+exclude = [".git", "__pycache__", ".pytest_cache", ".tokensave", "build", "dist", "*.egg-info"]
+allow_never_files = ["bag_of_tricks/secret_scrub.py"]
+
+[[tree]]
+root = "~/scripts/bench_runner"
+hosts = ["hub", "studio", "worker-mini", "builder-a", "builder-b", "road-laptop"]
+recursive = true
+mirror = true
+exclude = ["__pycache__", ".pytest_cache"]
+
+[[tree]]
+root = "~/bench/configs"
+hosts = ["hub", "studio", "worker-mini", "builder-a", "builder-b", "road-laptop"]
+recursive = false
+mirror = true
+suffixes = [".toml"]
+
+[[tree]]
+root = "~/projects/job-router"
+hosts = ["hub", "studio"]
+recursive = true
+exclude = [".git", "__pycache__", ".pytest_cache", "logs"]
+
+[[tree]]
+root = "~/projects/job-router/swarm"
+hosts = ["hub", "studio", "worker-mini", "road-laptop"]
+recursive = false
+mirror = true
+names = ["leaf_config.py"]
+at = { worker-mini = "~/.local/share/swarm-leaf", road-laptop = "~/.local/share/swarm-leaf" }
+
+[[tree]]
+root = "~/projects/job-router/hooks"
+hosts = ["hub", "studio", "worker-mini", "road-laptop"]
+recursive = false
+mirror = true
+names = ["guard_leaf_swarm.py"]
+
+[[tree]]
+root = "~/bin"
+hosts = ["hub", "studio", "worker-mini", "builder-a", "builder-b", "road-laptop"]
+recursive = false
+mirror = true
+names = ["bench-runner", "fleet-drift"]
+
+[[tree]]
+root = "~/bin"
+hosts = ["hub", "studio", "worker-mini"]
+recursive = false
+exclude = ["__pycache__"]
+
+[[tree]]
+root = "~/.agents/skills"
+hosts = ["hub", "worker-mini", "road-laptop"]
+recursive = true
+exclude = ["__pycache__"]
+exclude_top = ["private-*"]
+
+[toolchain]
+tools = ["python3", "git", "rustc", "cargo", "gcc", "cmake"]
+
+[[toolchain.allow]]
+tool = "rustc"
+hosts = ["road-laptop"]
+reason = "lightweight laptop carries no Rust toolchain"
+
+[sweep]
+controllers = ["hub", "studio"]
+journal = "~/.cache/swarm/jobs.jsonl"
+
+[sweep.job_dirs]
+hosts = ["worker-mini", "road-laptop"]
+root = "~/swarm-jobs"
+hours = 24
+
+[sweep.tmp_builds]
+hosts = ["hub", "worker-mini", "road-laptop"]
+root = "/tmp"
+names = ["parser-build", "linter-build", "runtime-build"]
+hours = 24
+
+[sweep.runs]
+hosts = ["hub", "studio"]
+root = "~/.cache/swarm/runs"
+hours = 72
+
+[sweep.backups]
+hosts = ["hub", "studio", "worker-mini", "builder-a", "builder-b"]
+roots = ["~/bench/configs", "~/bin"]
+hours = 72
+
+[floors]
+branch = "floor"
+repos = ["parser", "linter", "runtime"]
+
+[floors.roots]
+hub = ["/srv/bench-floor"]
+studio = ["/srv2/bench-floor", "~/bench-floor"]
+default = ["~/bench-floor"]
+
+[floors.optional]
+builder-b = ["linter", "runtime"]
+road-laptop = ["parser", "linter", "runtime"]

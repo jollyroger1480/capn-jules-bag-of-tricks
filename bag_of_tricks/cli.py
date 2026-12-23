@@ -631,7 +631,7 @@ def _cmd_guard(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 
 def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
-    from .fleet_ops import pick_best_host, probe_fleet, sync_to_fleet
+    from .fleet_ops import EX_TEMPFAIL, pick_best_host, probe_fleet, sync_to_fleet, timing_blocked
 
     if args.fleet_cmd == "status":
         rows = probe_fleet(cfg)
@@ -644,20 +644,28 @@ def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                     continue
                 gpu = f" | GPU: {r['gpu']}" if r.get("gpu") else ""
                 data = f" | /data {r['data_disk_pct']}%" if r.get("data_disk_pct") is not None else ""
+                timing = f" | TIMING: {r['timing']}" if r.get("timing") else ""
                 print(
                     f"[ONLINE ] {r['host']}: load {r['load1']}/{r['cpus']}c "
-                    f"| free RAM {r['mem_avail_mb']} MB | / {r['root_disk_pct']}%{data}{gpu}"
+                    f"| free RAM {r['mem_avail_mb']} MB | / {r['root_disk_pct']}%{data}{gpu}{timing}"
                 )
         return 0
     if args.fleet_cmd == "pick":
         rows = probe_fleet(cfg)
         best = pick_best_host(rows, min_free_mb=args.min_free_mb)
+        blocked = timing_blocked(rows) if best is None else []
         if best and not best.get("meets_min", True):
             print(
                 f"warning: no awake host has {args.min_free_mb} MB free RAM and room on /; "
                 f"{best['host']} is only the best of the rest",
                 file=sys.stderr,
             )
+        if blocked:
+            why = "; ".join(f"{r['host']}: timing session ({r['timing']})" for r in blocked)
+            print(f"no host has room: {why}", file=sys.stderr)
+            if args.json:
+                _print_json({"best": None, "timing_blocked": True, "fleet": rows})
+            return EX_TEMPFAIL
         if args.json:
             _print_json({"best": best, "fleet": rows})
         elif best:

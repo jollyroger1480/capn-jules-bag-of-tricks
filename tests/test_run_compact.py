@@ -220,3 +220,29 @@ def test_unread_middle_of_a_huge_log_is_stated(tmp_path: Path) -> None:
     res = rc.run_compact([sys.executable, "-c", code], log_dir=tmp_path)
     assert res["lines"] == 1_500_000 and not res["log_redacted"]
     assert "in the middle not examined]" in res["output"] and "1499999" in res["output"]
+
+
+# --- bag run --test ----------------------------------------------------------------
+
+def test_run_test_uses_the_repos_own_command(tmp_path: Path, monkeypatch, capsys) -> None:
+    from bag_of_tricks.cli import main as cli_main
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "Makefile").write_text("test:\n\t@echo ran in $(CURDIR) with $(MORE)\n")
+    monkeypatch.chdir(tmp_path / "sub")
+    assert cli_main(["run", "--test", "--", "MORE=extra"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("# test: make test MORE=extra\n# exit 0 in ")
+    assert f"ran in {tmp_path} with extra" in out
+
+
+def test_run_test_without_a_known_command(tmp_path: Path, monkeypatch, capsys) -> None:
+    from bag_of_tricks.cli import main as cli_main
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "Makefile").write_text("build:\n\ttouch built\n")
+    monkeypatch.chdir(tmp_path)
+    assert cli_main(["run", "--test"]) == 2
+    assert "no test command found" in capsys.readouterr().err
+    assert not (tmp_path / "built").exists()

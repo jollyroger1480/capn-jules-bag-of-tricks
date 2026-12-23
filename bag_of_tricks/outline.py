@@ -361,6 +361,7 @@ def cli_run(args: Any) -> int:
     except (OSError, ValueError) as exc:
         print(f"bag outline: {exc}", file=sys.stderr)
         return 2
+    args.plain_tokens = args.file.stat().st_size // 4
     if args.json:
         print(json.dumps({k: v for k, v in res.items() if k != "text"}, indent=2))
     else:

@@ -12,7 +12,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `bag outline`: headings, keys, or symbols of one file.
 - `bag csv`: column profile and sample rows of a CSV or TSV.
 - `bag recent`: uncommitted paths, last commits, and recently modified files.
-- `bag run`: runs a command and prints only its result, errors, and last lines.
+- `bag run`: runs a command and prints only its result, errors, and last lines. `--test` finds and runs the repo's own test command.
+- `bag err`: takes a traceback or compiler error and prints the source around the failing lines.
+- `bag svc`: state of a systemd unit and its last relevant log lines, or the list of failed units.
+- `bag sys`: cores, load, RAM, swap, GPU, and disks of this machine.
+- `bag stats`: a local usage counter with estimated token savings. It records no arguments, and `BAG_NO_STATS=1` turns it off.
+- `hooks/agent-hint.sh`: advises an AI agent when a `bag` command is cheaper than the shell command it is about to run. `bag hooks agent` prints the setup.
 - `bag slice` takes several symbols, line ranges like `120-180`, and `--callers`.
 - `bag map` works on a single script and lists every public def in it.
 - `bag scrub` works on a single file, takes `--strict`, and honours a `bag-scrub: allow` comment on a line.

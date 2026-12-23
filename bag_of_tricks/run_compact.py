@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -279,10 +280,28 @@ def run_compact(
 
 def cli_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (prefix with --)")
+    p.add_argument("--test", action="store_true", help="Run this repo's own test command; more arguments go after --")
     p.add_argument("--timeout", type=float, default=None, help="Kill the process group after N seconds")
     p.add_argument("--tail", type=int, default=15, help="Trailing lines always kept (default: 15)")
     p.add_argument("--max-chars", type=int, default=3000, help="Max output chars (default: 3000)")
     p.add_argument("--json", action="store_true")
+
+
+def _test_command(extra: list[str]) -> tuple[list[str], Path] | None:
+    """The test command of the current folder, else of its git root, and where to run it."""
+    from .ctx_pack import detect_test_commands
+
+    here = Path.cwd()
+    root = next((d for d in (here, *here.parents) if (d / ".git").exists()), here)
+    for folder in dict.fromkeys((here, root)):
+        for line in detect_test_commands(folder):
+            words = shlex.split(line)
+            if "build" in words:
+                continue
+            if words[0] in ("npm", "cargo") and extra:
+                words.append("--")
+            return [*words, *extra], folder
+    return None
 
 
 def _on_term(signum: int, _frame: Any) -> None:
@@ -293,6 +312,13 @@ def cli_run(args: argparse.Namespace) -> int:
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
+    cwd = None
+    if args.test:
+        found = _test_command(cmd)
+        if found is None:
+            print("bag run --test: no test command found here; use: bag run -- <cmd...>", file=sys.stderr)
+            return 2
+        cmd, cwd = found
     if not cmd:
         print("bag run: no command given (usage: bag run -- <cmd...>)", file=sys.stderr)
         return 2
@@ -302,15 +328,21 @@ def cli_run(args: argparse.Namespace) -> int:
     except ValueError:  # not the main thread
         pass
     try:
-        result = run_compact(cmd, timeout=args.timeout, tail=args.tail, max_chars=args.max_chars)
+        result = run_compact(cmd, cwd=cwd, timeout=args.timeout, tail=args.tail, max_chars=args.max_chars)
     except (OSError, ValueError) as exc:
         print(f"bag run: {strip_control(str(exc))}", file=sys.stderr)
         return 2
     finally:
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
+    try:
+        args.plain_tokens = os.path.getsize(result["log_path"]) // 4
+    except OSError:
+        pass
     if args.json:
         print(json.dumps({k: v for k, v in result.items() if k != "text"}, indent=2))
     else:
+        if args.test:
+            print(f"# test: {strip_control(shlex.join(result['cmd']))}")
         sys.stdout.write(result["text"])
     return TIMEOUT_EXIT if result["timed_out"] else int(result["exit"])

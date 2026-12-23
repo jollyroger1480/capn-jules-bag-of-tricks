@@ -198,7 +198,7 @@ def build_benchmark_card() -> Path:
     )
     d.text(
         (110, 796),
-        "24 cmds: ctx find tool grep refs tree outline csv recent run map slice diff json log ports media + 7 more  |  MIT",
+        "29 cmds: ctx find tool grep refs tree outline csv recent run map slice diff json log ports media + 12 more  |  MIT",
         font=font(FONT_MONO, 16),
         fill=GOLD,
     )
@@ -260,7 +260,7 @@ def build_architecture_card() -> Path:
     rrect(d, [80, 482, 1520, 738], 18, (16, 23, 35), outline=GREEN, width=2)
     d.text(
         (110, 498),
-        "ONE CLI FOR EVERY AI AGENT  |  v2.2 TOOLKIT (3 PILLARS, 24 COMMANDS)  |  0.19s WARM SSH REFRESH",
+        "ONE CLI FOR EVERY AI AGENT  |  v2.2 TOOLKIT (3 PILLARS, 29 COMMANDS)  |  0.19s WARM SSH REFRESH",
         font=font(FONT_MONO, 18),
         fill=GREEN,
     )

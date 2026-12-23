@@ -40,7 +40,11 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | `bag outline <file>` | Structure of one file: Markdown headings, YAML/TOML/JSON keys, or code symbols, with line numbers. |
 | `bag csv <file \| ->` | Column profile and sample rows of a CSV or TSV (`-r` rows, `--max-cols`, `--max-cell`). |
 | `bag recent [dir]` | What changed lately: uncommitted paths and last commits. `--mtime` adds files modified in the last `--days` (default 3). |
-| `bag run -- <cmd>` | Runs a command, prints the exit code, errors, and last lines (`--tail`), and keeps the full output in a log file. Passes the exit code through; `--timeout` kills the whole process group. |
+| `bag run -- <cmd>` | Runs a command, prints the exit code, errors, and last lines (`--tail`), and keeps the full output in a log file. Passes the exit code through; `--timeout` kills the whole process group. `--test` finds and runs the repo's own test command. |
+| `bag err [file \| -]` | Takes a traceback or compiler output and prints the error lines plus the source around the lines it names. Python, pytest, Node, Go, Rust, TypeScript, and `path:line` output such as gcc or mypy. Opens only files inside the project. |
+| `bag svc [unit]` | State of a systemd unit and its last relevant log lines, user or system. Without a unit it lists the failed ones. Read-only. |
+| `bag sys` | This machine in a few lines: cores, load, RAM, swap, GPU, and free disk space. |
+| `bag stats` | How often each command ran, for whom, and an estimate of the tokens saved. `--days N`, `--by caller`. |
 | `bag find <words>` | Sub-millisecond SQLite FTS5 search over local projects, AI model folders, static paths, and parallel SSH hosts. |
 | `bag tool <words>` | Stemmed BM25 search across local CLIs (`~/bin`, `~/scripts`, `~/.local/bin`) and MCP wrapper folders, stamped with static danger flags. |
 | `bag ctx [repo]` | Single ~400-token cold-start pack: branch, dirty/untracked counts, top 12 changed paths, last 5 commits, detected test command, README lead, and trimmed codemap. |
@@ -55,6 +59,7 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | `bag fleet status \| pick \| sync` | Probes awake SSH hosts in parallel, picks the quietest box with `pick`, and runs dry-run-first `rsync` (`--apply` to transfer) that excludes secrets and caches. |
 | `bag scrub [path]` | Pre-commit secret and custom blocklist scanner (redacted output, non-zero exit) plus `--clean-junk` for `__pycache__`, `*.bak`, and `*.swp`. Files it could not scan (too big, unreadable) are always listed; they fail the scan with `--staged` or `--strict`. End a line with `bag-scrub: allow` to accept a deliberate fake. |
 | `bag hooks install [repo]` | Installs idempotent `pre-commit` (`bag scrub --staged .`) and `post-commit`/`post-merge` (background `bag map`) git hooks. A hook that is a symlink or not a shell script is left alone, named in the output, and makes the command exit 1. |
+| `bag hooks agent` | Prints how to wire the hint hook into an AI agent. Changes nothing. |
 | `bag doctor` | Checks index freshness, FTS5 support, broken symlinks in tool dirs, >85% disk warnings, and fleet reachability. |
 | `bag refresh` | Incrementally refreshes locations (parallel SSH), tools, and `search.db`. |
 | `bag bench` | Runs the local token and latency benchmark on your own hardware. |
@@ -75,7 +80,11 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | Read part of a file | `bag slice file.py name` or `bag slice file.py 120-180` |
 | Look at data | `bag json`, `bag csv` |
 | Run a build or test without the noise | `bag run -- <cmd>` |
+| Run this repo's tests | `bag run --test` |
+| Get from an error to the code | `bag err` |
 | Read a log you already have | `bag log` |
+| Find out why a service is down | `bag svc <unit>` |
+| Check this machine before a heavy job | `bag sys` |
 | Review changes, then check for leaks | `bag diff`, `bag scrub .` |
 
 ### Static danger flags (never runs `-h`)
@@ -102,7 +111,8 @@ An agent runs `bag` on repos it did not write and prints the result into a chat.
 - **Secret files stay closed.** `.env`, private keys, credential files, and their backup copies (`.env.bak`, `id_rsa~`) are skipped by `bag grep` and left out of `bag tree` and `bag recent`. `slice`, `csv`, and `outline` refuse to open one and exit 2. `bag diff` shows that such a file changed, but not its content. `bag fleet sync` never copies them.
 - **Output is redacted.** Every command that prints file content, command output, or commit messages masks known key and token shapes, and private keys from BEGIN to END. `bag run` also redacts the log it keeps.
 - **A hostile repo's git config is defused.** `ctx`, `diff`, `recent`, `tree`, and `scrub --staged` switch off the programs a repo can name in its own `.git/config`: fsmonitor, hooks, diff and textconv drivers, clean/smudge filters, gpg, and fetch transports.
-- **Cache files are private.** Indexes, codemaps, and run logs are readable only by you (0700 folders, 0600 files).
+- **An error message cannot open any file.** `bag err` follows only paths inside the project, skips secret files and library folders, and lists the rest by name.
+- **Cache files are private.** Indexes, codemaps, run logs, and the usage counter are readable only by you (0700 folders, 0600 files).
 
 Known limits:
 
@@ -169,6 +179,33 @@ bag ports
 ## Wire it into your AI agents
 
 Copy [AGENTS_SNIPPET.md](AGENTS_SNIPPET.md) into your `AGENTS.md` or `CLAUDE.md` so Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes reaches for `bag` before crawling disks or dumping raw logs.
+
+### Hint hook
+
+`hooks/agent-hint.sh` looks at a shell command before the agent runs it. When a `bag` command does the same job with fewer tokens, it adds one line of advice:
+
+```
+$ hooks/agent-hint.sh 'cat build.log'
+bag hint: `bag log build.log` prints only the errors and their context from this 480 KB file.
+```
+
+It covers broad `find`, `ls -R`, `grep -r`, `cat` of a big file, JSON, CSV, or log, raw `git diff`, `journalctl`, `docker logs`, `systemctl status`, and test or build commands. It never blocks or changes a command, and it stays silent when the output is piped or redirected. A command with nothing to match costs about 2 ms, a full check about 22 ms.
+
+To set it up in Claude Code:
+
+1. Run `bag hooks agent`. It prints a JSON block with the right path and edits nothing.
+2. Merge the block into `~/.claude/settings.json` for all projects, or `.claude/settings.json` for one. If `PreToolUse` already has entries, add this one to the list.
+3. Start a new session.
+
+To remove it, delete that entry. For other agents, call the script with the command as its argument, or send the same JSON (`{"tool_input": {"command": "..."}, "cwd": "..."}`) on stdin.
+
+### Usage counter
+
+Each `bag` command appends one line to `usage.jsonl` in the cache folder: time, command name, caller, milliseconds, tokens printed, tokens the plain way would have printed, and exit code. Arguments, paths, and output are never recorded, and nothing leaves the machine. The file is private (0600) and holds at most 1 MB, plus one older file of the same size.
+
+`bag stats` sums it up. "Saved" is an estimate: it compares the output with reading the whole file or log, counts at most 25,000 tokens per run, and shows `-` where there is no fair comparison.
+
+The caller comes from environment variables that agents set, such as `CLAUDECODE`. Set `BAG_CALLER=name` to choose it yourself, or `BAG_NO_STATS=1` to turn the counter off.
 
 ## Tests
 

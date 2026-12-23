@@ -53,7 +53,7 @@ Installing a CLI does nothing if your agent keeps reaching for `find` and `cat`.
 4. Trim noise with `bag diff`, `bag json -`, and `bag log`.
 5. Check load with `bag ports` or `bag fleet pick`, lock heavy GPU runs with `bag guard`, and catch leaks before commit with `bag scrub` and `bag hooks install .`.
 
-## How the 24 commands work in practice
+## How the 29 commands work in practice
 
 ### `bag find` and `bag refresh`
 
@@ -115,6 +115,17 @@ bag grep "def main" -g '*.py'
 bag refs slice_symbol
 bag run -- python3 -m pytest -q
 ```
+
+### `bag err`, `bag svc`, `bag sys`, and `bag stats`
+
+Also new in v2.2:
+
+- `bag err` takes a traceback or compiler error and prints the source around the failing lines. It opens only files inside the project.
+- `bag svc <unit>` shows the state of a systemd unit and its last relevant log lines. Without a unit it lists the failed ones.
+- `bag sys` shows cores, load, RAM, swap, GPU, and disks in one call.
+- `bag stats` shows how often each command ran and an estimate of the tokens saved. The counter stays on your machine and records no arguments.
+
+There is also an optional hint hook for AI agents. When an agent is about to `cat` a huge log or run a raw `git diff`, it adds one line that names the cheaper `bag` command. It never blocks anything. `bag hooks agent` prints the setup.
 
 ### `bag diff`, `bag json`, and `bag log`
 

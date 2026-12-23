@@ -273,6 +273,8 @@ def cli_run(args: Any) -> int:
     except (OSError, ValueError) as exc:
         print(f"bag csv: {exc}", file=sys.stderr)
         return 2
+    if str(args.file) != "-":
+        args.plain_tokens = Path(args.file).stat().st_size // 4
     if args.json:
         print(json.dumps({k: v for k, v in res.items() if k != "text"}, indent=2))
     else:

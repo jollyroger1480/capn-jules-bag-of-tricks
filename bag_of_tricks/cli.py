@@ -30,6 +30,7 @@ COMMANDS: dict[str, dict[str, str]] = {
         "json": "JSON schema and sample table",
         "csv": "CSV/TSV column profile and sample rows",
         "log": "Strip log noise, dedupe lines & extract error windows",
+        "err": "Traceback or compiler error in, failing source lines out",
         "media": "4-line ffprobe spec card + optional contact sheet & center crop",
     },
     "Change": {
@@ -40,6 +41,8 @@ COMMANDS: dict[str, dict[str, str]] = {
         "run": "Run a command and print only its result, errors, and tail",
         "guard": "Run a heavy command under a lock + nice/ionice/RAM guard",
         "ports": "Listening TCP ports, top processes & GPU snapshot",
+        "svc": "State of a systemd unit and its last relevant log lines",
+        "sys": "This machine at a glance: cores, RAM, swap, load, GPU, disks",
         "bench": "Reproducible local token & latency benchmark",
     },
     "Fleet and setup": {
@@ -47,10 +50,11 @@ COMMANDS: dict[str, dict[str, str]] = {
         "refresh": "Refresh location, tool & FTS5 indexes",
         "doctor": "Check indexes, broken symlinks, disk & fleet",
         "init": "Write starter config.json if not present",
+        "stats": "How often bag ran, for whom, and the tokens it saved (local only)",
     },
     "Safety": {
         "scrub": "Scan for leaked secrets/blocklist terms & clean junk",
-        "hooks": "Install pre-commit scrub + codemap refresh git hooks",
+        "hooks": "Install git hooks (scrub, codemap); show the agent hint hook setup",
     },
 }
 
@@ -62,6 +66,10 @@ PLUGINS = {
     "refs": "refs",
     "csv": "csv_peek",
     "outline": "outline",
+    "err": "err_slice",
+    "svc": "svc_status",
+    "sys": "box_facts",
+    "stats": "usage",
 }
 
 NEEDS_CONFIG = {"find", "tool", "refresh", "fleet", "doctor"}
@@ -123,6 +131,12 @@ def _print_hits(hits: list[dict], limit: int, terms: list[str], as_json: bool, s
         print(f"no hits; try: bag grep {text}", file=sys.stderr)
     elif more and not as_json:
         print(f"+{more} more")
+
+
+def _listing_tokens(rows: Any, text_key: str) -> int:
+    """Tokens to read the whole index as a plain list: names, paths, and descriptions."""
+    chars = sum(len(str(r.get(key) or "")) for r in rows or [] for key in ("name", "path", text_key))
+    return chars // 4
 
 
 def _repo_root_of(path: Path) -> Path:
@@ -282,6 +296,8 @@ def _build_parser(argv: list[str]) -> argparse.ArgumentParser:
     ph_in.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Git repository path (default: .)")
     ph_in.add_argument("--json", action="store_true")
 
+    hsub.add_parser("agent", help="Print how to wire the hint hook into an AI agent (changes nothing)")
+
     p_doc = parsers["doctor"]
     p_doc.add_argument("--no-fleet", action="store_true", help="Skip SSH fleet probe")
     p_doc.add_argument("--json", action="store_true")
@@ -345,6 +361,7 @@ def _cmd_find(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     from .fleet_map import load_location_index, search_locations
 
     doc = load_location_index(cfg, rebuild=args.rebuild)
+    args.plain_tokens = _listing_tokens(doc.get("entries"), "desc")
     hits = search_locations(doc, args.terms, kind=args.kind, host=args.host, limit=ALL_HITS, use_fts=True)
     _print_hits(hits, args.limit, args.terms, args.json, _show_location)
     return 0
@@ -355,6 +372,7 @@ def _cmd_tool(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     from .tool_search import search_tools
 
     doc = load_tools_index(cfg, rebuild=args.rebuild)
+    args.plain_tokens = _listing_tokens(doc.get("tools"), "description")
     hits = search_tools(
         doc, args.terms, server=args.server, danger_only=args.danger, limit=ALL_HITS, use_fts=True
     )
@@ -395,6 +413,7 @@ def _cmd_grep(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    args.plain_tokens = res["raw_tokens"]
     if args.json:
         _print_json({k: v for k, v in res.items() if k != "text"})
     else:
@@ -413,6 +432,8 @@ def _cmd_map(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     except (OSError, ValueError) as exc:
         print(f"bag map: {exc}", file=sys.stderr)
         return 2
+    if args.path.is_file():
+        args.plain_tokens = args.path.stat().st_size // 4
     problems: list[str] = []
     hooks = install_git_hooks(args.path, problems=problems) if args.install_hooks else []
     for problem in problems:
@@ -478,6 +499,7 @@ def _cmd_slice(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             _print_json(res)
         print(res["error"], file=sys.stderr)
         return 2
+    args.plain_tokens = res.get("full_tokens")
     missing = res.get("missing") or []
     code = 0 if res["found"] and not missing else 1
 
@@ -509,6 +531,7 @@ def _cmd_diff(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
     max_tokens = DEFAULT_MAX_TOKENS if args.max_tokens is None else args.max_tokens
     res = smart_diff(args.repo, base=args.base, staged=args.staged, max_tokens=max_tokens)
+    args.plain_tokens = res.get("raw_tokens")
     if args.json:
         _print_json(res)
         return 1 if res.get("error") else 0
@@ -532,6 +555,7 @@ def _cmd_json(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     except ValueError as exc:
         print(f"Invalid JSON: {exc}", file=sys.stderr)
         return 1
+    args.plain_tokens = res["raw_tokens"]
     if args.json:
         _print_json(res)
     else:
@@ -546,6 +570,7 @@ def _cmd_log(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if raw is None:
         return 1
     res = compact_log(raw, context=args.context, max_lines=args.max_lines)
+    args.plain_tokens = res["raw_tokens"]
     if args.json:
         _print_json(res)
     else:
@@ -702,6 +727,11 @@ def _cmd_scrub(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 
 def _cmd_hooks(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    if args.hooks_cmd == "agent":
+        from .agent_hint import hook_command, install_text
+
+        print(install_text(hook_command()), end="")
+        return 0
     from .hooks_doctor import install_all_hooks
 
     problems: list[str] = []
@@ -798,6 +828,9 @@ def _cmd_bench(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import time
+
+    start = time.perf_counter()
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = _build_parser(argv)
     args, extra = ap.parse_known_args(argv)
@@ -807,6 +840,20 @@ def main(argv: list[str] | None = None) -> int:
     elif extra:
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
 
+    from . import usage
+
+    # Count what is printed; `bag stats` reads the totals. Arguments are never recorded.
+    out = sys.stdout
+    counted = sys.stdout = usage.CountingOut(out)
+    try:
+        code = _dispatch(command, args)
+    finally:
+        sys.stdout = out
+    usage.record(command, time.perf_counter() - start, counted.chars, getattr(args, "plain_tokens", None), code)
+    return code
+
+
+def _dispatch(command: str, args: argparse.Namespace) -> int:
     cfg: dict[str, Any] = {}
     # `init` creates the file; a --config given to any other command must be usable.
     if command in NEEDS_CONFIG or (args.config is not None and command != "init"):

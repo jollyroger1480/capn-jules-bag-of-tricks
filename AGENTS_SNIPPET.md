@@ -21,8 +21,11 @@ Before running `find`, `ls -R`, SSH directory sweeps, raw `git diff`, whole-file
 17. See the structure of one file: `bag outline <file>`
 18. Profile a CSV or TSV: `bag csv <file|->`
 19. See what changed lately: `bag recent [dir]`
-20. Run a build or test and get only the result, errors, and tail: `bag run -- <cmd>`
-21. Respect danger flags (`[runs-on-h]`, `[paid-api]`, `[live-write]`, `[desktop-control]`). Never pass `-h` to a `[runs-on-h]` script.
+20. Run a build or test and get only the result, errors, and tail: `bag run -- <cmd>`, or `bag run --test` for the repo's own tests
+21. Go from a traceback or compiler error to the failing lines: `bag err <file|->`
+22. Check a systemd unit and its log: `bag svc <unit>` (no unit lists the failed ones)
+23. Check cores, RAM, swap, GPU, and disks of this machine: `bag sys`
+24. Respect danger flags (`[runs-on-h]`, `[paid-api]`, `[live-write]`, `[desktop-control]`). Never pass `-h` to a `[runs-on-h]` script.
 
 Optional companion CLIs (use when installed on `PATH`):
 - `ast-grep` for AST-aware code search and rewrites

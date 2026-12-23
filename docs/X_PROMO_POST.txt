@@ -1,7 +1,7 @@
 === TWEET 1 (Main Post — attach media/capn_jules_bag_of_tricks_launch_1080p.mp4 + link to native X Article) ===
 Got tired of watching my coding agents burn 32,085 tokens crawling folders, dumping 150 tool schemas, and reading whole scripts before writing line 1.
 
-Bundled all 24 zero-dependency Python stdlib fixes into Cap'n Jules' Bag of Tricks v2.2 (SQLite FTS5 + two JSON caches, MIT). Cuts discovery from 32,085 down to 68 tokens (99.8%) in 1.37 ms, and pairs with 9 great open-source CLIs.
+Bundled all 29 zero-dependency Python stdlib fixes into Cap'n Jules' Bag of Tricks v2.2 (SQLite FTS5 + two JSON caches, MIT). Cuts discovery from 32,085 down to 68 tokens (99.8%) in 1.37 ms, and pairs with 9 great open-source CLIs.
 
 Full breakdown in the X Article: https://x.com/jollyroger1480/status/2135593685194600608
 

@@ -240,6 +240,7 @@ def compact_grep(
         "total_files": len(by_file),
         "shown": shown,
         "duplicate_files": same_as_shown,
+        "raw_tokens": sum(len(p) + len(t) + 6 for p, _, t in hits) // 4,  # what plain grep -rn prints
         "files": files_out,
         "text": "\n".join(lines) + "\n",
     }

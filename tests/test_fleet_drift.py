@@ -480,17 +480,17 @@ def test_bad_flag_mixes_are_refused(real, argv):
 
 def test_floor_rows_catches_stale_shas_and_respects_optional(real):
     got = {
-        "hub": {"ada": "aaaa11111111", "linter": "dddd11111111", "faiss": "ffff11111111", "rust": "rrrr11111111"},
-        "studio": {"ada": "aaaa11111111", "linter": "dddd11111111", "faiss": "0000stale000", "rust": "rrrr11111111"},
-        "builder-b": {"ada": "aaaa11111111", "linter": "MISSING", "faiss": "ffff11111111", "rust": "MISSING"},
-        "road-laptop": {"ada": "MISSING", "linter": "MISSING", "faiss": "1111stale111", "rust": "MISSING"},
+        "hub": {"parser": "aaaa11111111", "linter": "dddd11111111", "extra": "ffff11111111", "runtime": "rrrr11111111"},
+        "studio": {"parser": "aaaa11111111", "linter": "dddd11111111", "extra": "0000stale000", "runtime": "rrrr11111111"},
+        "builder-b": {"parser": "aaaa11111111", "linter": "MISSING", "extra": "ffff11111111", "runtime": "MISSING"},
+        "road-laptop": {"parser": "MISSING", "linter": "MISSING", "extra": "1111stale111", "runtime": "MISSING"},
     }
-    cfg = {**real, "floors": {**real["floors"], "repos": ["ada", "linter", "faiss", "rust"]}}
+    cfg = {**real, "floors": {**real["floors"], "repos": ["parser", "linter", "extra", "runtime"]}}
     rows = {r["repo"]: r for r in fd.floor_rows(got, cfg)}
-    assert rows["ada"]["mismatch"] == []
-    assert rows["linter"]["mismatch"] == []   # builder_b & road-laptop missing is optional
-    assert rows["runtime"]["mismatch"] == []    # builder_b & road-laptop missing is optional
-    assert rows["faiss"]["mismatch"] == ["studio", "road-laptop"]  # stale SHA caught even on optional box!
+    assert rows["parser"]["mismatch"] == []
+    assert rows["linter"]["mismatch"] == []
+    assert rows["runtime"]["mismatch"] == []
+    assert rows["extra"]["mismatch"] == ["studio", "road-laptop"]
     assert fd.exempt_reason(real, "worker-mini", "~/bin/bench-runner") is None
 
 
@@ -557,7 +557,7 @@ def test_changed_file_goes_only_to_the_boxes_that_differ(fleet):
     fleet.write("hub", "a", "new")
     assert {h for h, _ in fleet.run()} == {"worker-mini"}
     assert (fleet.dir / "worker-mini/a").read_text() == "new"
-    assert fleet.log().count(f"push {fleet.dir}/hub/a -> worker_mini\n") == 1
+    assert fleet.log().count(f"push {fleet.dir}/hub/a -> worker-mini\n") == 1
 
 
 @pytest.mark.parametrize("damage", ["missing", "unreadable", "other config", "too old"])

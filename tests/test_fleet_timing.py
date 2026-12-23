@@ -63,3 +63,8 @@ def test_bag_fleet_pick_skips_timing_hosts_and_exits_75_when_all_timing(
     rows[1]["timing"] = "triage running"
     assert cli_main(["--config", str(cfg_file), "fleet", "pick"]) == 75
     assert "no host has room" in capsys.readouterr().err
+
+
+def test_probe_local_executes_cleanly() -> None:
+    row = fleet_ops._probe_local("hub", {"timing_locks": [], "timing_tools": ["bench_floor"]})
+    assert row["online"] is True and row["cpus"] >= 1 and "timing" in row

@@ -148,9 +148,7 @@ def _timing_reason(fcfg):
                 ["systemctl", "--user", "show", "-p", "Id,LoadState,ActiveState", *units],
                 capture_output=True, text=True, timeout=3, check=True,
             ).stdout
-            for blk in txt.strip().split("
-
-"):
+            for blk in txt.strip().split(chr(10) + chr(10)):
                 u = dict(ln.split("=", 1) for ln in blk.splitlines() if "=" in ln)
                 if u.get("LoadState") == "loaded" and u.get("ActiveState") in ("active", "activating"):
                     return f"{u['Id']} active"
@@ -169,9 +167,9 @@ def _timing_reason(fcfg):
                     fields = stat_txt.rpartition(")")[2].split()
                     if not fields or fields[0] in "ZTX":
                         continue
-                    raw = Path(f"/proc/{name}/cmdline").read_text(errors="replace").rstrip("\0")
+                    raw = Path(f"/proc/{name}/cmdline").read_text(errors="replace").rstrip(chr(0))
                     if raw:
-                        argv_list.append(raw.split("\0"))
+                        argv_list.append(raw.split(chr(0)))
                 except OSError:
                     continue
         except OSError:

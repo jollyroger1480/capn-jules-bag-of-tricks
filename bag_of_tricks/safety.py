@@ -295,9 +295,9 @@ def inside(path: Path, root: Path) -> bool:
 
 def read_capped(path: Path, *, root: Path | None = None, max_bytes: int = 2_000_000) -> str:
     """Read at most `max_bytes` of a regular file. Raises OSError for devices, pipes,
-    and (when `root` is given) symlinks that lead outside it."""
-    if root is not None and path.is_symlink() and not inside(path, root):
-        raise OSError(f"{path}: symlink leaves {root}")
+    and (when `root` is given) paths that lead outside it."""
+    if root is not None and not inside(path, root):  # any folder on the way may be the link
+        raise OSError(f"{path}: leads out of {root}")
     st = path.stat()
     if not stat.S_ISREG(st.st_mode):
         raise OSError(f"{path}: not a regular file")
@@ -306,6 +306,15 @@ def read_capped(path: Path, *, root: Path | None = None, max_bytes: int = 2_000_
     if data.startswith(b"\xef\xbb\xbf"):
         data = data[3:]
     return data.decode("utf-8", errors="replace")
+
+
+def file_tokens(path: str | Path) -> int | None:
+    """Rough token cost of a whole file, or None when it is gone. Only feeds `bag stats`,
+    so it must never fail a command that has already done its work."""
+    try:
+        return Path(path).stat().st_size // 4
+    except OSError:
+        return None
 
 
 # --- private cache -------------------------------------------------------------

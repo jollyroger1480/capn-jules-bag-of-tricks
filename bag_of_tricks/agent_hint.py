@@ -11,6 +11,7 @@ nothing from the package and little from the standard library.
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 BIG_FILE = 12_000  # bytes: about 3,000 tokens, or a 300-line script
@@ -29,62 +30,103 @@ BUILDERS = {
     "npm": {"test", "run"}, "pnpm": {"test", "run"}, "yarn": {"test", "run"},
     "mvn": set(), "gradle": set(), "make": set(), "pytest": set(), "tox": set(),
 }
-OPERATORS = set("();<>|&")
+OPENERS = {"for": "done", "while": "done", "until": "done", "select": "done", "if": "fi", "case": "esac", "{": "}"}
+ENDERS = {"done", "fi", "esac", "}"}
+LEADERS = {"do", "then", "else", "elif", "!"}
+QUIET_JOURNAL = ("--disk-usage", "--list-boots", "--vacuum", "--rotate", "--flush", "--sync", "--version", "--help")
+TOKEN_RE = re.compile(
+    r"""[ \t]+|(?P<op>\$\(|[<>]\(|&>>?|[<>][<>&|]?|\|[|&]?|&&?|;[;&]?|[()\n])"""
+    r"""|(?P<word>(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|\$(?!\()|[^\s();<>|&'"\\$])+)|\s""",
+    re.S,
+)
+PIECE_RE = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)""", re.S)
+
+
+def _word(raw: str) -> str:
+    """A shell word without its quotes and escapes."""
+    return PIECE_RE.sub(lambda m: m[1] or m[2] or m[3] or "", raw)
 
 
 def _split(command: str, cwd: str) -> list[tuple[list[str], str]]:
     """Simple commands whose output reaches the agent, each with its working directory.
 
-    A command that is piped, redirected, or captured with $( ) is left out: its output
-    does not land in the chat.
+    Left out: a command that is piped, redirected, or captured with $( ), one that reads
+    from a pipe, and everything in a group or loop that is itself piped or redirected.
     """
-    import shlex
-
     at = command.find("<<")
     if at >= 0:  # a here-document is data, not commands
         end = command.find("\n", at)
         command = command[: end if end >= 0 else len(command)]
-    lex = shlex.shlex(command.replace("\\\n", " ").replace("\n", " ; "), posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
-    lex.commenters = ""
+    command = command.replace("\\\n", " ")
 
     out: list[tuple[list[str], str]] = []
     words: list[str] = []
-    hidden = False  # output goes to a file
-    captured: list[bool] = []  # one entry per open "("
+    hidden = False  # this output does not reach the agent, or the input is a pipe
     skip = False  # the next word is a redirect target
+    outer: list[tuple[str, list[str], bool, int]] = []  # open brackets and loops: kind, words, hidden, len(out)
+    group = -1  # len(out) before the group that just ended
 
-    def close(piped: bool) -> None:
-        nonlocal words, hidden, cwd
-        if words and words[0] == "cd" and len(words) == 2:
+    def end_command() -> None:
+        nonlocal words, hidden, cwd, group
+        while words and (words[0] in OPENERS or words[0] in LEADERS):
+            if words[0] in OPENERS:
+                outer.append((OPENERS[words[0]], [], False, len(out)))
+            words = [] if words[0] in ("for", "select", "case") else words[1:]
+        if words and words[0] in ENDERS:
+            if outer and outer[-1][0] == words[0]:
+                group = outer.pop()[3]
+        elif len(words) == 2 and words[0] == "cd":
             cwd = os.path.join(cwd, os.path.expanduser(words[1]))
-        elif words and not piped and not hidden and not any(captured):
+        elif words and not hidden and not any(kind == "$(" for kind, *_ in outer):
             out.append((words, cwd))
+            group = -1
         words, hidden = [], False
 
-    for tok in lex:
-        if not set(tok) <= OPERATORS:
+    pos = 0
+    while pos < len(command):
+        m = TOKEN_RE.match(command, pos)
+        if not m:
+            raise ValueError("unbalanced quotes")
+        pos = m.end()
+        op = m["op"]
+        if m["word"]:
             if skip:
                 skip = False
             else:
-                words.append(tok)
+                words.append(_word(m["word"]))
+        elif not op:
             continue
-        if ">" in tok or "<" in tok:
+        elif op in ("$(", "<(", ">(", "("):
+            outer.append(("(" if op == "(" else "$(", words, hidden, len(out)))
+            words, hidden, skip = [], False, False
+        elif op == ")":
+            end_command()
+            while outer:  # a loop left open inside the brackets ends with them
+                kind, words, hidden, start = outer.pop()
+                if kind == "$(":
+                    words = [*words, "$()"]
+                    break
+                if kind == "(":
+                    group = start
+                    break
+        elif op[0] in "<>" or op.startswith("&>"):
             skip = True
-            if ">" in tok:
-                if words and words[-1] == "2":
+            if op[0] != "<":
+                if words and words[-1] == "2" and op != "&>":
                     words.pop()  # only the error stream is redirected
                 else:
                     hidden = True
-            continue
-        was_capture = bool(words) and words[-1].endswith("$")
-        close(piped=tok in ("|", "|&"))
-        for ch in tok:
-            if ch == "(":
-                captured.append(was_capture)
-            elif ch == ")" and captured:
-                captured.pop()
-    close(piped=False)
+                    if words and words[0] in ENDERS or not words and group >= 0:
+                        end_command()
+                        del out[group if group >= 0 else len(out):]
+        else:
+            piped = op in ("|", "|&")
+            hidden = hidden or piped
+            end_command()
+            if piped and group >= 0:
+                del out[group:]
+            hidden, group = piped, -1
+    end_command()
     return out
 
 
@@ -97,7 +139,7 @@ def _strip_prefix(words: list[str]) -> list[str]:
         elif head == "timeout":
             rest = words[1:]
             while rest and rest[0].startswith("-"):
-                rest = rest[1:]
+                rest = rest[2 if rest[0] in ("-k", "-s") else 1:]
             words = rest[1:]
         else:
             break
@@ -108,7 +150,11 @@ def _show(text: str) -> str:
     """An argument quoted for the hint line, or a placeholder when it is long or odd."""
     import shlex
 
-    return shlex.quote(text) if len(text) <= 120 and text.isprintable() else "<file>"
+    if len(text) > 120 or not text.isprintable():
+        return "<file>"
+    if text.startswith("~/") and len(text) > 2:  # a quoted ~ is not expanded
+        return "~/" + shlex.quote(text[2:])
+    return shlex.quote(text)
 
 
 def _short_flags(args: list[str]) -> str:
@@ -181,6 +227,8 @@ def _log_hint(cmd: str, args: list[str]) -> str | None:
     """journalctl, dmesg, docker logs, kubectl logs."""
     if any(a == "--follow" for a in args) or (cmd != "dmesg" and "f" in _short_flags(args)):
         return None
+    if any(a.startswith(QUIET_JOURNAL) for a in args):
+        return None
     count = _count(args, 10**9)
     if count is not None and count <= 50:
         return None
@@ -217,7 +265,9 @@ def _hint_one(words: list[str], cwd: str) -> str | None:
             return None
         if set(flags) & set("lLcqm") or any(a.startswith(("--files", "--count", "--quiet", "--max-count", "--json")) for a in args):
             return None
-        if plain and os.path.isfile(os.path.join(cwd, plain[-1])):
+        if len(plain) > 2 or (len(plain) == 2 and set(plain[1]) & set("*?[$")):
+            return None  # several paths: bag grep takes one
+        if plain and os.path.isfile(os.path.join(cwd, os.path.expanduser(plain[-1]))):
             return None
         return "`bag grep <pattern> [path]` groups the hits per file, names the function, and caps the output"
     if cmd in ("cat", "less", "more", "bat", "batcat"):

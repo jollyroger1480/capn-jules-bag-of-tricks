@@ -59,6 +59,13 @@ def work(tmp_path: Path) -> Path:
     ("free -h; df -h", "bag sys"),
     ("echo start\ncat big.py", "bag outline"),
     ("sudo cat big.py", "bag outline"),
+    ("cat big.py 2>&1", "bag outline"),
+    ("timeout -k 5 60 cat big.py", "bag outline"),
+    ("(cd sub; cat deep.py)", "bag outline deep.py"),
+    ("if true; then cat big.py; fi", "bag outline"),
+    ("find . \\( -name a -o -name b \\)", "bag find"),
+    ("python3 -m pytest $(ls tests) -q", "bag run --"),
+    ("echo x | wc -l; cat big.py", "bag outline"),
 ])
 def test_advises(command: str, says: str, work: Path) -> None:
     line = hint(command, str(work))
@@ -69,6 +76,12 @@ def test_advises(command: str, says: str, work: Path) -> None:
     "", "echo hi", "cat small.py", "cat small.json", "cat missing.py", "cat sub", "ls -la", "tree -L 2",
     "cat big.py | grep x", "cat big.py > copy.py", "cat big.py >> copy.py", "grep -rn foo . | head -5",
     "x=$(cat big.py)", "for f in $(find . -name x); do echo $f; done",
+    "find . \\( -name a -o -name b \\) | head", "find . '(' -name a ')' | head",
+    "(dmesg || journalctl -k) | tail -5", "(cat big.py) > copy.py", "{ cat big.py; } | head", "{ cat big.py; } > copy.py",
+    "for i in 1 2; do cat big.py; done | head", "while true; do cat big.py; done > copy.py",
+    "for tree in a b; do echo $tree; done", "ls | rg foo", "python3 -m pytest $(ls tests) -q | tail -3", "diff <(cat big.py) <(cat t.csv)", "cat big.py &> copy.py",
+    "echo $(for i in 1; do cat big.py; done)", 'echo "$(cat big.py)"', "grep -rn foo a b c", "grep -rn foo logs/*.toml",
+    "journalctl --disk-usage", "case x in x) echo hi ;; esac", "f() { echo hi; }",
     "head -n 20 big.py", "tail -f b.log", "tail -50 b.log",
     "grep foo big.py", "grep -rl foo .", "grep -rc foo .", "rg -l foo", "rg --files", "rg foo big.py", "rg -m 5 foo",
     "find . -maxdepth 1 -name x", "find . -name '*.tmp' -delete", "find . -exec wc -l {} +",
@@ -80,6 +93,12 @@ def test_advises(command: str, says: str, work: Path) -> None:
 ])
 def test_stays_silent(command: str, work: Path) -> None:
     assert hint(command, str(work)) is None
+
+
+def test_home_paths_stay_usable(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(work))
+    assert "`bag outline ~/big.py`" in (hint("cat ~/big.py", "/") or "")
+    assert "`bag outline ~/'my file.py'`" in (hint("cat ~/'my file.py'", "/") or "")
 
 
 def test_long_or_odd_names_are_not_repeated(work: Path) -> None:

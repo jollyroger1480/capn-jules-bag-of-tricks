@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 
 from . import config
 from .log_compact import ERROR_LINE_RE, _clean_raw_lines, _dedupe_adjacent, _traceback_ends
-from .safety import private_dir, redact, strip_control, write_private
+from .safety import file_tokens, private_dir, redact, strip_control, write_private
 
 # A line made only of rule/dot characters, with or without a percentage: "....  [ 50%]".
 NOISE_RE = re.compile(r"[\s.\-_=*#>|/\\+~]{3,}(?:\[?\s*\d{1,3}%\]?)?\s*")
@@ -335,10 +335,7 @@ def cli_run(args: argparse.Namespace) -> int:
     finally:
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
-    try:
-        args.plain_tokens = os.path.getsize(result["log_path"]) // 4
-    except OSError:
-        pass
+    args.plain_tokens = file_tokens(result["log_path"])
     if args.json:
         print(json.dumps({k: v for k, v in result.items() if k != "text"}, indent=2))
     else:

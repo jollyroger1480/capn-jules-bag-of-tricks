@@ -240,6 +240,7 @@ def peek_csv(
         "rows": total_rows,
         "cols": width,
         "size": _human_size(size),
+        "raw_tokens": size // 4,
         "delimiter": delimiter,
         "columns": columns,
         "extra_columns": len(extra),
@@ -273,8 +274,7 @@ def cli_run(args: Any) -> int:
     except (OSError, ValueError) as exc:
         print(f"bag csv: {exc}", file=sys.stderr)
         return 2
-    if str(args.file) != "-":
-        args.plain_tokens = Path(args.file).stat().st_size // 4
+    args.plain_tokens = res["raw_tokens"]
     if args.json:
         print(json.dumps({k: v for k, v in res.items() if k != "text"}, indent=2))
     else:

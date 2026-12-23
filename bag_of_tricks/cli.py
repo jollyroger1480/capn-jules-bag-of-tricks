@@ -423,6 +423,7 @@ def _cmd_grep(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 def _cmd_map(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     from .repo_map import build_repo_map, install_git_hooks
+    from .safety import file_tokens
 
     if not args.path.exists():
         print(f"bag map: path not found: {args.path}", file=sys.stderr)
@@ -433,7 +434,7 @@ def _cmd_map(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         print(f"bag map: {exc}", file=sys.stderr)
         return 2
     if args.path.is_file():
-        args.plain_tokens = args.path.stat().st_size // 4
+        args.plain_tokens = file_tokens(args.path)
     problems: list[str] = []
     hooks = install_git_hooks(args.path, problems=problems) if args.install_hooks else []
     for problem in problems:

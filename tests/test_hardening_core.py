@@ -475,3 +475,40 @@ def test_guard_passes_lock_fd_and_forwards_signals(tmp_path: Path, monkeypatch: 
     assert seen["fd_path"] == str(tmp_path / "t.lock")
     assert killed == [(4242, signal.SIGHUP), (4242, signal.SIGTERM)]
     assert signal.getsignal(signal.SIGHUP) is before
+
+
+def test_read_capped_refuses_a_linked_folder_on_the_way(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    (root / "real").mkdir(parents=True)
+    (root / "real" / "a.py").write_text("ok\n")
+    (tmp_path / "away").mkdir()
+    (tmp_path / "away" / "a.py").write_text("no\n")
+    os.symlink(tmp_path / "away", root / "link")
+    os.symlink(root / "real", root / "alias")
+    os.symlink(root, tmp_path / "root-link")
+    for path in (root / "real" / "a.py", root / "alias" / "a.py"):
+        assert safety.read_capped(path, root=root) == "ok\n"
+    assert safety.read_capped(tmp_path / "root-link" / "real" / "a.py", root=tmp_path / "root-link") == "ok\n"
+    for name in ("link/a.py", "real/../../away/a.py"):
+        with pytest.raises(OSError):
+            safety.read_capped(root / name, root=root)
+
+
+def test_remote_scan_script_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The script sent over ssh is built as text, so run it for real with a stand-in ssh."""
+    from bag_of_tricks.fleet_map import scan_ssh_host
+
+    (tmp_path / "bin").mkdir()
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text(f"#!/bin/sh\nexec '{sys.executable}' -I -\n")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{ssh.parent}:/usr/bin:/bin")
+    (tmp_path / "roots" / "plain").mkdir(parents=True)
+    (tmp_path / "roots" / "titled").mkdir()
+    (tmp_path / "roots" / "titled" / "README.md").write_text("# A title\n")
+    host = {"name": 'my "box"', "ssh_target": "box", "project_roots": [str(tmp_path / "roots")]}
+    options = {"skip_dirs": set(), "max_manifest_bytes": 1000, "timeout_sec": 1, "remote_sleep_sec": 0}
+    rows, ok = scan_ssh_host(host, **options)
+    assert ok and {r["name"]: r["desc"] for r in rows} == {"plain": 'Project on my "box"', "titled": "A title"}
+    again, ok = scan_ssh_host(host, prev_map={r["path"]: r for r in rows}, **options)
+    assert ok and again == rows

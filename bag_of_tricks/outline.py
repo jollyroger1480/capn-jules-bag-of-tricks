@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .json_peek import infer_schema
-from .safety import is_secret_name, mask, read_capped, redact, strip_control
+from .safety import file_tokens, is_secret_name, mask, read_capped, redact, strip_control
 from .slicer import list_symbols, script_language
 
 MARKDOWN_EXTS = {".md", ".markdown", ".mdx", ".mdown"}
@@ -361,7 +361,7 @@ def cli_run(args: Any) -> int:
     except (OSError, ValueError) as exc:
         print(f"bag outline: {exc}", file=sys.stderr)
         return 2
-    args.plain_tokens = args.file.stat().st_size // 4
+    args.plain_tokens = file_tokens(args.file)
     if args.json:
         print(json.dumps({k: v for k, v in res.items() if k != "text"}, indent=2))
     else:

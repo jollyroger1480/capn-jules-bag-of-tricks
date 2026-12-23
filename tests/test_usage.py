@@ -1,6 +1,8 @@
 """Tests for the local usage counter and `bag stats`."""
 from __future__ import annotations
 
+import importlib
+import io
 import json
 import os
 import subprocess
@@ -137,3 +139,32 @@ def test_counter_loads_nothing_heavy() -> None:
     code = "import sys, os, time; a = set(sys.modules); import bag_of_tricks.usage; print(*sorted(set(sys.modules) - a))"
     res = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, timeout=30)
     assert res.stdout.split() == ["bag_of_tricks", "bag_of_tricks.usage"]
+
+
+@pytest.mark.parametrize(
+    ("command", "module", "worker"),
+    [("csv", "csv_peek", "peek_csv"), ("outline", "outline", "outline"), ("map", "repo_map", "build_repo_map")],
+)
+def test_a_file_that_vanishes_after_the_read_does_not_fail_the_command(
+    command: str, module: str, worker: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / ("t.csv" if command == "csv" else "t.py")
+    src.write_text("a,b\n1,2\n" if command == "csv" else "def f():\n    return 1\n")
+    mod = importlib.import_module(f"bag_of_tricks.{module}")
+    real = getattr(mod, worker)
+
+    def read_then_delete(*args: object, **kwargs: object) -> object:
+        res = real(*args, **kwargs)
+        src.unlink()
+        return res
+
+    monkeypatch.setattr(mod, worker, read_then_delete)
+    argv = ["map", str(src)] if command == "map" else [command, str(src)]
+    assert cli_main(argv) == 0
+    assert _rows()[-1]["cmd"] == command
+
+
+def test_csv_from_stdin_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("a,b\n" + "1,2\n" * 1000))
+    assert cli_main(["csv", "-"]) == 0
+    assert _rows()[-1]["plain"] == 1001

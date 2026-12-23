@@ -100,15 +100,15 @@ def parse_needs(values: list[str]) -> dict:
     needs: dict = {}
     for item in ",".join(values).split(","):
         key, _, value = item.strip().partition("=")
-        if key in ("avx2", "gpu") and not value:
-            needs[key] = True
-        elif key in ("ram", "cores"):
+        if key in ("avx2", "gpu", "gpu-image", "gpu_image") and not value:
+            needs["gpu_image" if key.startswith("gpu") and "image" in key else key] = True
+        elif key in ("ram", "cores", "vram"):
             try:
                 needs[key] = float(value)
             except ValueError:
                 raise PickError(f"--need {key} wants a number, got {value!r}") from None
         elif item:
-            raise PickError(f"unknown need {item!r}: avx2, gpu, ram=GB or cores=N")
+            raise PickError(f"unknown need {item!r}: avx2, gpu, gpu-image, vram=GB, ram=GB or cores=N")
     return needs
 
 
@@ -214,7 +214,8 @@ def job_spec(cfg: dict, kind: str, needs: dict) -> dict:
     """The kind's expected use, raised to what --need asks for."""
     spec = cfg["kind"][kind]
     return {**spec, "ram_gb": max(spec["ram_gb"], needs.get("ram", 0)),
-            "cores": max(spec["cores"], needs.get("cores", 0))}
+            "cores": max(spec["cores"], needs.get("cores", 0)),
+            "min_vram_gb": max(float(spec.get("min_vram_gb") or 0), needs.get("vram", 0))}
 
 
 def judge(cfg: dict, name: str, facts: dict, kind: str, needs: dict, held: list[dict], sync: bool = False) -> dict:
@@ -243,6 +244,26 @@ def judge(cfg: dict, name: str, facts: dict, kind: str, needs: dict, held: list[
         return no("no AVX2")
     if needs.get("gpu") and not box.get("gpu"):
         return no("no GPU for jobs")
+    if spec.get("need_gpu_image") or needs.get("gpu_image"):
+        if not box.get("gpu_image", False):
+            probe_raw = box.get("gpu_image_probe")
+            probe_ok = False
+            if probe_raw:
+                pp = Path(probe_raw).expanduser()
+                try:
+                    pdata = json.loads(pp.read_text())
+                    probe_ok = isinstance(pdata, dict) and pdata.get("ok") is True and (
+                        not isinstance(pdata.get("at"), (int, float)) or (time.time() - float(pdata["at"])) <= 7 * 86400
+                    )
+                except (OSError, ValueError):
+                    probe_ok = False
+            if not probe_ok:
+                return no("gpu_image disabled until probe passes")
+    need_vram = max(float(spec.get("min_vram_gb") or 0), float(needs.get("vram") or 0))
+    if need_vram > 0:
+        box_vram = box.get("gpu_vram_gb")
+        if box_vram is None or float(box_vram) < need_vram:
+            return no(f"VRAM {box_vram or 0} GB < {need_vram:g} GB")
     if facts["cores"] < needs.get("cores", 0):
         return no(f"{facts['cores']} cores, need {needs['cores']:g}")
     ram = facts["ram_free_gb"] - sum(h["ram_gb"] for h in fresh)
@@ -408,7 +429,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
             argv, cmd = argv[:cut], argv[cut + 1:]
     parser = argparse.ArgumentParser(prog="fleet-pick", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kind", default="test", choices=["test", "build", "bench-prep", "light"])
+    parser.add_argument("--kind", default="test", choices=["test", "build", "bench-prep", "light", "gpu-image"])
     parser.add_argument("--need", action="append", default=[], metavar="WHAT")
     parser.add_argument("--exclude", action="append", default=[], metavar="BOX")
     parser.add_argument("--config", help=argparse.SUPPRESS)

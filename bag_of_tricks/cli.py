@@ -264,7 +264,12 @@ def _build_parser(argv: list[str]) -> argparse.ArgumentParser:
     p_guard.add_argument("--no-nice", action="store_true", help="Do not wrap with nice")
     p_guard.add_argument("--no-ionice", action="store_true", help="Do not wrap with ionice -c 3")
     p_guard.add_argument("--min-free-mb", type=int, default=0, help="Wait until at least N MB RAM is free")
-    p_guard.add_argument("--timeout", type=float, default=None, help="Max seconds to wait for lock/RAM")
+    p_guard.add_argument("--min-vram-mb", type=int, default=0, help="Require and wait for at least N MB free discrete GPU VRAM")
+    p_guard.add_argument("--timeout", type=float, default=None, help="Max seconds to wait for lock/RAM/VRAM")
+    p_guard.add_argument("--stall-timeout", type=float, default=None, help="Kill job if CPU/IO/output stops making progress for N seconds")
+    p_guard.add_argument("--max-runtime", type=float, default=None, help="Hard wall-clock runtime limit in seconds")
+    p_guard.add_argument("--watch-path", type=Path, default=None, help="Output file or directory to watch for progress")
+    p_guard.add_argument("--require-probe", type=Path, default=None, help="Require passing GPU probe JSON file before starting")
     p_guard.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
 
     p_fleet = parsers["fleet"]
@@ -617,7 +622,11 @@ def _cmd_guard(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        print("Usage: bag guard [--lock NAME] [--min-free-mb N] -- <command...>", file=sys.stderr)
+        print(
+            "Usage: bag guard [--lock NAME] [--min-free-mb N] [--min-vram-mb N] "
+            "[--stall-timeout SEC] [--require-probe FILE] -- <command...>",
+            file=sys.stderr,
+        )
         return 2
     return run_guarded(
         cmd,
@@ -627,6 +636,11 @@ def _cmd_guard(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         nice_level=None if args.no_nice else args.nice,
         idle_io=not args.no_ionice,
         min_free_mb=args.min_free_mb,
+        min_vram_mb=args.min_vram_mb,
+        stall_timeout_sec=args.stall_timeout,
+        max_runtime_sec=args.max_runtime,
+        watch_path=args.watch_path,
+        require_probe=args.require_probe,
     )
 
 

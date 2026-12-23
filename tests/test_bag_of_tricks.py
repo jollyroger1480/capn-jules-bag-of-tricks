@@ -1536,3 +1536,42 @@ def test_grep_cli_exit_codes(tmp_path, capsys):
     assert cli_main(["grep", "absent-text", str(root)]) == 1
     assert cli_main(["grep", "(", str(root)]) == 2
     assert cli_main(["grep", "x", str(root / "nope")]) == 2
+
+
+def test_guard_vram_probe_and_watchdog(tmp_path: Path) -> None:
+    import json, sys, time
+    from bag_of_tricks.guard import check_probe_file, run_guarded, vram_stats_mb
+
+    # 1. Missing probe blocks with exit 126
+    probe_file = tmp_path / "probe.json"
+    ok, why = check_probe_file(probe_file)
+    assert not ok and "missing" in why
+    rc = run_guarded([sys.executable, "-c", "print('should-not-run')"],
+                     lock_name="gpu_test_probe", lock_dir=tmp_path,
+                     require_probe=probe_file, nice_level=None, idle_io=False)
+    assert rc == 126
+
+    # 2. Passing probe allows execution
+    probe_file.write_text(json.dumps({"ok": True, "at": time.time()}))
+    rc = run_guarded([sys.executable, "-c", "print('ok')"],
+                     lock_name="gpu_test_probe", lock_dir=tmp_path,
+                     require_probe=probe_file, nice_level=None, idle_io=False)
+    assert rc == 0
+
+    # 3. Simulated PCIe bus drop (0xffffffff config) detected as lost
+    drm = tmp_path / "drm"
+    dev = drm / "card2" / "device"
+    dev.mkdir(parents=True)
+    (dev / "config").write_bytes(b"\xff\xff\xff\xff")
+    (dev / "mem_info_vram_total").write_text(str(4 * 1024 * 1024 * 1024))
+    (dev / "mem_info_vram_used").write_text("0")
+    st = vram_stats_mb(drm)
+    assert st["lost"] is True and st["found"] is False
+
+    # 4. Stall watchdog kills a hung child group and releases lock
+    t0 = time.monotonic()
+    rc = run_guarded([sys.executable, "-c", "import time; time.sleep(30)"],
+                     lock_name="gpu_test_stall", lock_dir=tmp_path,
+                     stall_timeout_sec=0.4, kill_grace_sec=0.2,
+                     nice_level=None, idle_io=False)
+    assert rc == 124 and (time.monotonic() - t0) < 5.0

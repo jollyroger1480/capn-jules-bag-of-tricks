@@ -260,11 +260,17 @@ def probe_gpus() -> list[dict[str, Any]]:
     drm = Path("/sys/class/drm")
     if drm.is_dir():
         for busy in sorted(drm.glob("card*/device/gpu_busy_percent")):
+            card_dir = busy.parent
+            try:
+                with open(card_dir / "config", "rb") as fh:
+                    if fh.read(4) == b"\xff\xff\xff\xff":
+                        continue
+            except OSError:
+                pass
             try:
                 pct = int(busy.read_text(encoding="utf-8", errors="ignore").strip())
             except (OSError, ValueError):
                 continue
-            card_dir = busy.parent
             info: dict[str, Any] = {
                 "vendor": "amd",
                 "name": card_dir.parent.name,

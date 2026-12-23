@@ -1,0 +1,10 @@
+[Unit]
+Description=Incremental low-I/O refresh for Bag of Tricks location & tool indexes
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=15%
+MemoryMax=128M
+ExecStart=%h/.local/bin/bag refresh

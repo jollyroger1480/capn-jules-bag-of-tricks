@@ -1,0 +1,23 @@
+1
+00:00:00,400 --> 00:00:08,800
+Your AI agent burns 32,106 tokens finding folders, loading tool schemas, reading whole scripts, and parsing messy logs.
+
+2
+00:00:09,100 --> 00:00:19,025
+bag find, tool, and ctx run SQLite FTS5 in 1.07 ms, stamp danger flags, and leave 151 tokens.
+
+3
+00:00:19,325 --> 00:00:29,425
+bag map, slice, diff, log, and json trim bloat fast: 89.4% off slices, 98.9% off diffs, 99.4% off logs.
+
+4
+00:00:29,725 --> 00:00:39,550
+bag guard locks GPU and CPU jobs with flock. fleet picks quiet boxes. scrub, hooks, doctor, ports, and media catch leaks and bad video encodes.
+
+5
+00:00:39,850 --> 00:00:47,600
+Drop AGENTS_SNIPPET.md and the agent skill into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. One rule keeps sessions lean.
+
+6
+00:00:47,900 --> 00:00:57,675
+Zero pip installs, Python 3.9+ stdlib, MIT licensed. Run ./install.sh --systemd for the 4:15 AM timer, then bag bench.

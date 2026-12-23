@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""CLI wrapper for Cap'n Jules' Bag of Tricks (`bag`)."""
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from bag_of_tricks.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

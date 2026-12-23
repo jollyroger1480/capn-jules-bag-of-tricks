@@ -1,0 +1,14 @@
+=== TWEET 1 (Main Post — attach media/capn_jules_bag_of_tricks_launch_1080p.mp4) ===
+My coding agents used to burn 32,085 tokens just finding a project folder and loading tool schemas before writing a single line.
+
+Shipped Cap'n Jules' Bag of Tricks v2.1: 17 zero-dependency Python CLI tricks + 9 companion CLIs that cut agent context waste up to 99.8% (32,085 -> 68 tokens). Full how-to article + launch video attached.
+
+Tip jar:
+Cash App: https://cash.app/$jollyroger1480
+BTC: bc1qydycnf5pjhez5d0mrgmmumyv2g5nc63mwet89j
+
+=== TWEET 2 (Reply underneath — repo link only, NO dono links) ===
+Repo (MIT, zero pip deps): https://github.com/jollyroger1480/capn-jules-bag-of-tricks
+
+Install and run your first cold-start context pack in 30 seconds:
+git clone https://github.com/jollyroger1480/capn-jules-bag-of-tricks.git && cd capn-jules-bag-of-tricks && ./install.sh && bag ctx .

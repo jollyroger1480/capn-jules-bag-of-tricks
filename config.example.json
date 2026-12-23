@@ -1,0 +1,49 @@
+{
+  "locations": {
+    "local_host": "workstation",
+    "project_roots": [
+      "~/projects",
+      "~/code"
+    ],
+    "model_roots": [
+      "/srv/models"
+    ],
+    "static_locations": [
+      {
+        "name": "shared-assets",
+        "host": "workstation",
+        "kind": "asset",
+        "path": "/srv/shared-assets",
+        "tags": ["luts", "sfx", "overlays", "media"],
+        "desc": "Shared LUTs, SFX, and video overlays."
+      }
+    ],
+    "ssh_hosts": [
+      {
+        "name": "archive-box",
+        "ssh_target": "archive-box",
+        "project_roots": [
+          "/srv/projects"
+        ]
+      }
+    ],
+    "skip_dirs": [
+      "node_modules", ".git", "__pycache__", "shared-assets",
+      "_archive", "_staging", "_tmp", "venv", ".venv"
+    ],
+    "max_manifest_bytes": 24576,
+    "ssh_timeout_sec": 2,
+    "remote_sleep_sec": 0.004,
+    "max_age_sec": 86400
+  },
+  "tools": {
+    "sources": [
+      {"path": "~/bin", "mode": "bin"},
+      {"path": "~/scripts", "mode": "scripts"},
+      {"path": "~/.local/bin", "mode": "localbin"}
+    ],
+    "mcp_servers_dir": "~/mcp-servers",
+    "docs": [],
+    "overrides_file": "~/.config/bag-of-tricks/overrides.json"
+  }
+}

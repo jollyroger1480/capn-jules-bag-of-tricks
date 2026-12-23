@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily off-peak refresh for Cap'n Jules' Bag of Tricks (04:15 AM)
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

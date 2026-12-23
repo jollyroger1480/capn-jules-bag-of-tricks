@@ -1,23 +1,23 @@
 1
-00:00:00,350 --> 00:00:10,100
-Boot up an agent, and it burns 32,085 tokens hunting folders, dumping schemas, and scrolling logs before line one.
+00:00:00,550 --> 00:00:10,939
+Ever watch your coding agent burn 32,000 tokens just hunting folders before line 1? Yeah, I got sick of that too. So I packed my shop hacks into Cap'n Jules' Bag of Tricks.
 
 2
-00:00:10,340 --> 00:00:23,815
-Two small JSON caches and SQLite FTS5 drop that to 68 tokens in 1.37 ms, and stop risky -h scripts before they fire.
+00:00:11,379 --> 00:00:22,633
+Instead of crawling your whole drive every session, two tiny caches hand back the exact path in ~1.4 ms, and static checks stop agents from firing risky -h scripts.
 
 3
-00:00:24,055 --> 00:00:32,855
-Slice pulls one function instead of the whole file. Diff strips lockfiles, and log zaps noisy builds down to the real error.
+00:00:23,073 --> 00:00:32,552
+Need one function? Grab just that block, not the whole file. Diffs skip lockfiles, and noisy build logs boil down to the real error.
 
 4
-00:00:33,095 --> 00:00:43,845
-Fleet scans every box on the network and picks the quietest one. Guard locks GPU jobs with flock, while scrub and media flag leaks or bad encodes.
+00:00:32,992 --> 00:00:43,776
+Got extra machines on your network? It picks the quietest box, locks GPU jobs so they don't collide, and catches stray keys before you push.
 
 5
-00:00:44,085 --> 00:00:56,535
-Drops into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. Snap in ast-grep, difft, scc, fd, yq, sd, biome, repomix, plus serena.
+00:00:44,216 --> 00:00:54,169
+Drop one short snippet into Claude, Cursor, Codex, Grok, Antigravity, or Hermes, plus 9 open-source companion CLIs wired right in.
 
 6
-00:00:56,775 --> 00:01:06,625
-Zero pip installs, MIT licensed. Clone it, run ./install.sh, then fire up bag bench in 30 seconds.
+00:00:54,609 --> 00:01:04,040
+Pure Python, zero pip installs, MIT open source. Clone it, run bag bench on your own rig in 30 seconds. Links below.

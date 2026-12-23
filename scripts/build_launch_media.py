@@ -381,8 +381,8 @@ def _bandlimited_saw(phase: np.ndarray, cutoff_env: np.ndarray, n_harm: int = 9)
     return out * 0.52
 
 
-def synth_80s_synthwave_and_sfx(total_dur: float, scene_starts: list[float]) -> np.ndarray:
-    """Generate a procedural 112 BPM D-minor 1980s synthwave bed + subtle terminal SFX (48 kHz stereo)."""
+def synth_80s_synthwave_and_sfx(total_dur: float, scene_starts: list[float]) -> tuple[np.ndarray, np.ndarray]:
+    """Generate procedural 112 BPM D-minor 1980s synthwave music + separate retro terminal SFX (48 kHz stereo)."""
     sr = 48000
     n_samples = int(round(total_dur * sr))
     music = np.zeros((n_samples, 2), dtype=np.float32)
@@ -484,9 +484,9 @@ def synth_80s_synthwave_and_sfx(total_dur: float, scene_starts: list[float]) -> 
     fade_out = min(n_samples, int(2.2 * sr))
     music[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)[:, None]
 
-    # RMS-normalize music bed to ~-20 dBFS so voiceover stays crisp on top
+    # RMS-normalize raw synthwave bed to -29.0 dBFS (EQ-carved & sidechain-ducked further under VO)
     rms = float(np.sqrt(np.mean(music * music) + 1e-12))
-    target_rms = 10.0 ** (-20.5 / 20.0)
+    target_rms = 10.0 ** (-29.0 / 20.0)
     music *= target_rms / rms
 
     # 2. Subtle retro terminal SFX tied to scene boundaries
@@ -556,7 +556,32 @@ def synth_80s_synthwave_and_sfx(total_dur: float, scene_starts: list[float]) -> 
     for ci, hz in enumerate((146.83, 220.00, 293.66, 440.00)):
         add_sfx(sfx, chord_t, beep(hz, 2.2, 1.5, sq=0.08), gain=0.065, pan=-0.3 + ci * 0.2)
 
-    return np.clip(music + sfx, -0.95, 0.95)
+    return np.clip(music, -0.95, 0.95), np.clip(sfx * 0.48, -0.45, 0.45)
+
+
+def _envelope_follower(mono_sq: np.ndarray, sr: int = 48000, attack_ms: float = 35.0, release_ms: float = 360.0) -> np.ndarray:
+    """Smooth lookahead-style envelope follower for broadcast sidechain ducking."""
+    # Downsample RMS envelope to 100 Hz control rate for fast, smooth attack/release
+    hop = max(1, sr // 100)
+    n_frames = int(math.ceil(len(mono_sq) / hop))
+    pad = n_frames * hop - len(mono_sq)
+    padded = np.pad(mono_sq, (0, pad)) if pad > 0 else mono_sq
+    rms_ctrl = np.sqrt(padded.reshape(n_frames, hop).mean(axis=1) + 1e-12)
+    # 50 ms lookahead so music ducks just before each syllable starts
+    look = min(5, max(1, n_frames - 1))
+    rms_ctrl = np.concatenate([rms_ctrl[look:], np.zeros(look, dtype=np.float32)])
+    a_att = math.exp(-1000.0 / (max(1.0, attack_ms) * 100.0))
+    a_rel = math.exp(-1000.0 / (max(1.0, release_ms) * 100.0))
+    env_ctrl = np.zeros(n_frames, dtype=np.float32)
+    cur = 0.0
+    for i, val in enumerate(rms_ctrl):
+        v = float(val)
+        cur = (a_att * cur + (1.0 - a_att) * v) if v > cur else (a_rel * cur + (1.0 - a_rel) * v)
+        env_ctrl[i] = cur
+    # Upsample smoothly back to sample rate
+    x_ctrl = np.linspace(0.0, len(mono_sq), n_frames, endpoint=False)
+    x_full = np.arange(len(mono_sq), dtype=np.float32)
+    return np.interp(x_full, x_ctrl, env_ctrl).astype(np.float32)
 
 
 def two_pass_loudnorm(in_wav: Path, out_wav: Path, target_i: float = -14.0, target_tp: float = -2.0, target_lra: float = 7.0) -> None:
@@ -595,109 +620,200 @@ def two_pass_loudnorm(in_wav: Path, out_wav: Path, target_i: float = -14.0, targ
 
 
 def synth_voiceover(vo_wav: Path, srt_path: Path) -> tuple[float, list[tuple[float, float, str]]]:
-    """Synthesize ~58-62s humanized Kokoro narration + procedural 80s synthwave + SFX."""
-    # Pairs of (tts_text, subtitle_text) so speech pronounces cleanly and SRT stays exact.
+    """Synthesize ~55-65s humanized narration (OmniVoice if available, else Kokoro CPU) + ducked 80s synthwave."""
+    # Custom conversational narration written for the ear (complements CRT visuals instead of reading prompts aloud).
     lines = [
         (
-            "Boot up an agent, and it burns thirty-two thousand eighty-five tokens hunting folders, dumping schemas, and scrolling logs before line one.",
-            "Boot up an agent, and it burns 32,085 tokens hunting folders, dumping schemas, and scrolling logs before line one.",
+            "Ever watch your coding agent burn thirty-two thousand tokens just hunting folders before it even writes line one? Yeah, I got sick of that too. So I packed all my shop hacks into Cap'n Jules' Bag of Tricks.",
+            "Ever watch your coding agent burn 32,000 tokens just hunting folders before line 1? Yeah, I got sick of that too. So I packed my shop hacks into Cap'n Jules' Bag of Tricks.",
         ),
         (
-            "Two small JSON caches and S Q L light F T S 5 drop that to sixty-eight tokens in one point three seven milliseconds, and stop risky dash h scripts before they fire.",
-            "Two small JSON caches and SQLite FTS5 drop that to 68 tokens in 1.37 ms, and stop risky -h scripts before they fire.",
+            "Instead of crawling your whole drive every session, two tiny caches hand back the exact path in about a millisecond. And it inspects your scripts safely, so an agent never blows up a live box just checking a help flag.",
+            "Instead of crawling your whole drive every session, two tiny caches hand back the exact path in ~1.4 ms, and static checks stop agents from firing risky -h scripts.",
         ),
         (
-            "Slice pulls one function instead of the whole file. Diff strips lockfiles, and log zaps noisy builds down to the real error.",
-            "Slice pulls one function instead of the whole file. Diff strips lockfiles, and log zaps noisy builds down to the real error.",
+            "Need one function? Grab just that block, not the whole file. Your diffs skip the lockfile junk, and a ten-thousand-line build blowup boils down to the three lines that actually broke.",
+            "Need one function? Grab just that block, not the whole file. Diffs skip lockfiles, and noisy build logs boil down to the real error.",
         ),
         (
-            "Fleet scans every box on the network and picks the quietest one. Guard locks G P U jobs with flock, while scrub and media flag leaks or bad encodes.",
-            "Fleet scans every box on the network and picks the quietest one. Guard locks GPU jobs with flock, while scrub and media flag leaks or bad encodes.",
+            "Got extra machines humming on your network? It checks every box and sends heavy jobs to the quietest one. Locks down your graphics card so jobs don't collide, and catches stray keys before you ever hit push.",
+            "Got extra machines on your network? It picks the quietest box, locks GPU jobs so they don't collide, and catches stray keys before you push.",
         ),
         (
-            "Drops into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. Snap in ast grep, diff tee, s c c, f d, y q, s d, biome, repo mix, plus serena.",
-            "Drops into Claude Code, Antigravity, Cursor, Codex, Grok, or Hermes. Snap in ast-grep, difft, scc, fd, yq, sd, biome, repomix, plus serena.",
+            "Drop one short snippet into Claude, Cursor, Codex, Grok, Antigravity, or Hermes, and they all play by the same rules. Plus nine killer open-source code tools are wired straight in out of the box.",
+            "Drop one short snippet into Claude, Cursor, Codex, Grok, Antigravity, or Hermes, plus 9 open-source companion CLIs wired right in.",
         ),
         (
-            "Zero pip installs, M I T licensed. Clone it, run dot slash install dot s h, then fire up bag bench in thirty seconds.",
-            "Zero pip installs, MIT licensed. Clone it, run ./install.sh, then fire up bag bench in 30 seconds.",
+            "Pure Python, zero pip installs, totally free and open source. Clone it, kick off the benchmark, and see how many tokens you save on your own rig in thirty seconds. Links are right below.",
+            "Pure Python, zero pip installs, MIT open source. Clone it, run bag bench on your own rig in 30 seconds. Links below.",
         ),
     ]
 
-    speed = 1.06
     tmp_dir = Path(tempfile.mkdtemp(prefix="bag_vo_"))
-    cpu_env = dict(os.environ)
-    cpu_env["CUDA_VISIBLE_DEVICES"] = ""
-    cpu_env["HIP_VISIBLE_DEVICES"] = ""
-    cpu_env["ROCR_VISIBLE_DEVICES"] = ""
-
     wav_paths = [tmp_dir / f"line_{i:02d}.wav" for i in range(len(lines))]
     tts_texts = [t for t, _ in lines]
-    batch_script = f"""
+    rendered_ok = False
+
+    # Engine 1: OmniVoice expressive neural TTS (if configured via BAG_OMNIVOICE_PYTHON or installed)
+    omni_py = os.environ.get("BAG_OMNIVOICE_PYTHON", "")
+    omni_instruct = os.environ.get("BAG_VO_INSTRUCT", "male, middle-aged, low pitch, american accent")
+    omni_ref_audio = os.environ.get("BAG_VO_REF_AUDIO", "")
+    omni_ref_text = os.environ.get("BAG_VO_REF_TEXT", "")
+    if omni_py and Path(omni_py).exists():
+        print(f"[VO] Synthesizing humanized narration with OmniVoice ({omni_instruct})...")
+        omni_script = f"""
+import os, torch, soundfile as sf
+from omnivoice.models.omnivoice import OmniVoice
+from omnivoice.utils.common import get_best_device
+
+device = get_best_device()
+model = OmniVoice.from_pretrained("k2-fsa/OmniVoice", device_map=device, dtype=torch.float16)
+texts = {tts_texts!r}
+paths = {[str(p) for p in wav_paths]!r}
+instruct = {omni_instruct!r}
+ref_audio = {omni_ref_audio!r} or None
+ref_text = {omni_ref_text!r} or None
+
+for i, (text, out_path) in enumerate(zip(texts, paths)):
+    kw = dict(text=text, language="en", num_step=32, guidance_scale=2.0, speed=1.03, denoise=True, postprocess_output=True)
+    if ref_audio and ref_text:
+        kw["ref_audio"] = ref_audio
+        kw["ref_text"] = ref_text
+    else:
+        kw["instruct"] = instruct
+    audios = model.generate(**kw)
+    sf.write(out_path, audios[0], model.sampling_rate)
+    if i == 0 and not ref_audio:
+        ref_audio = out_path
+        ref_text = text
+"""
+        omni_env = dict(os.environ)
+        if os.environ.get("BAG_OMNIVOICE_HF_HOME"):
+            omni_env["HF_HOME"] = os.environ["BAG_OMNIVOICE_HF_HOME"]
+        omni_env.setdefault("ROCM_PATH", "/opt/rocm")
+        omni_env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+        lock_script = os.environ.get("BAG_GPU_LOCK", "")
+        cmd = [omni_py, "-c", omni_script]
+        if lock_script and Path(lock_script).exists():
+            cmd = ["python3", lock_script, *cmd]
+        r = subprocess.run(cmd, env=omni_env, capture_output=True, text=True)
+        if r.returncode == 0 and all(p.exists() and p.stat().st_size > 1000 for p in wav_paths):
+            rendered_ok = True
+        else:
+            print(f"[VO] OmniVoice fallback to Kokoro (rc={r.returncode}): {r.stderr[-400:]}")
+
+    # Engine 2: Kokoro CPU fallback (zero GPU required for public repo users)
+    if not rendered_ok:
+        speed = 1.04
+        cpu_env = dict(os.environ)
+        cpu_env["CUDA_VISIBLE_DEVICES"] = ""
+        cpu_env["HIP_VISIBLE_DEVICES"] = ""
+        cpu_env["ROCR_VISIBLE_DEVICES"] = ""
+        batch_script = f"""
 import soundfile as sf, numpy as np
 from kokoro import KPipeline
 pipe = KPipeline(lang_code='a', device='cpu')
 texts = {tts_texts!r}
 paths = {[str(p) for p in wav_paths]!r}
 for text, out_path in zip(texts, paths):
-    segs = [audio for _, _, audio in pipe(text, voice='am_michael', speed={speed!r})]
+    segs = [audio for _, _, audio in pipe(text, voice='am_fenrir', speed={speed!r})]
     sf.write(out_path, np.concatenate(segs), 24000)
 """
-    rendered_ok = False
-    py_candidates = []
-    if os.environ.get("BAG_TTS_PYTHON"):
-        py_candidates.append(os.environ["BAG_TTS_PYTHON"])
-    py_candidates.extend([sys.executable, "python3"])
-    for py_bin in py_candidates:
-        if py_bin != "python3" and not Path(py_bin).exists():
-            continue
-        r = subprocess.run([py_bin, "-c", batch_script], env=cpu_env, capture_output=True, text=True)
-        if r.returncode == 0 and all(p.exists() and p.stat().st_size > 1000 for p in wav_paths):
-            rendered_ok = True
-            break
-    if not rendered_ok:
-        kokoro_bin = shutil.which("kokoro") or str(Path.home() / ".local/bin/kokoro")
-        for (tts_text, _), raw_wav in zip(lines, wav_paths):
-            subprocess.run([kokoro_bin, "-m", "am_michael", "-s", str(speed), "-t", tts_text, "-o", str(raw_wav)], env=cpu_env, check=True)
+        py_candidates = []
+        if os.environ.get("BAG_TTS_PYTHON"):
+            py_candidates.append(os.environ["BAG_TTS_PYTHON"])
+        py_candidates.extend([sys.executable, "python3"])
+        for py_bin in py_candidates:
+            if py_bin != "python3" and not Path(py_bin).exists():
+                continue
+            r = subprocess.run([py_bin, "-c", batch_script], env=cpu_env, capture_output=True, text=True)
+            if r.returncode == 0 and all(p.exists() and p.stat().st_size > 1000 for p in wav_paths):
+                rendered_ok = True
+                break
+        if not rendered_ok:
+            kokoro_bin = shutil.which("kokoro") or str(Path.home() / ".local/bin/kokoro")
+            for (tts_text, _), raw_wav in zip(lines, wav_paths):
+                subprocess.run([kokoro_bin, "-m", "am_fenrir", "-s", str(speed), "-t", tts_text, "-o", str(raw_wav)], env=cpu_env, check=True)
 
+    # Trim dead silence from each generated line, resample cleanly to 48k, and level-match per line
     chunks_meta: list[tuple[float, float, str]] = []
-    vo_track_path = tmp_dir / "vo_raw.wav"
-    cur_t = 0.35
-    gap = 0.24
+    cur_t = 0.55
+    gap = 0.44
     raw_segs: list[tuple[float, np.ndarray]] = []
-    for raw_wav, (_tts_text, sub_text) in zip(wav_paths, lines):
-        data, sr_in = sf.read(str(raw_wav), dtype="float32")
+    for idx, (raw_wav, (_tts_text, sub_text)) in enumerate(zip(wav_paths, lines)):
+        trimmed = tmp_dir / f"line_{idx:02d}_clean.wav"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(raw_wav),
+                "-af",
+                "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-42dB,"
+                "areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-42dB,areverse,"
+                "highpass=f=80",
+                "-ar", "48000", "-ac", "1", "-c:a", "pcm_f32le", str(trimmed),
+            ],
+            check=True,
+        )
+        data, _ = sf.read(str(trimmed), dtype="float32")
         if data.ndim > 1:
             data = data.mean(axis=1)
-        # Upsample 24k -> 48k cleanly via linear interp (exact 2x ratio)
-        if sr_in != 48000:
-            x_old = np.linspace(0.0, 1.0, len(data), endpoint=False)
-            n_new = int(round(len(data) * (48000.0 / sr_in)))
-            x_new = np.linspace(0.0, 1.0, n_new, endpoint=False)
-            data = np.interp(x_new, x_old, data).astype(np.float32)
+        # Gentle 12ms micro-fades to prevent clicks
+        f_n = min(len(data) // 4, int(0.012 * 48000))
+        if f_n > 0:
+            data[:f_n] *= np.linspace(0.0, 1.0, f_n, dtype=np.float32)
+            data[-f_n:] *= np.linspace(1.0, 0.0, f_n, dtype=np.float32)
+        # Level-match each line's active speech RMS so every scene has identical vocal presence
+        active = data[np.abs(data) > 0.008]
+        if len(active) > 1000:
+            l_rms = float(np.sqrt(np.mean(active * active) + 1e-12))
+            data = data * (10.0 ** (-17.5 / 20.0) / l_rms)
         dur = len(data) / 48000.0
         chunks_meta.append((cur_t, cur_t + dur, sub_text))
         raw_segs.append((cur_t, data))
         cur_t += dur + gap
 
-    total_dur = max(55.0, cur_t + 1.3)
+    total_dur = max(55.0, cur_t + 1.6)
     n_total = int(round(total_dur * 48000))
-    vo_bus = np.zeros((n_total, 2), dtype=np.float32)
+    vo_mono = np.zeros(n_total, dtype=np.float32)
     for st_t, seg in raw_segs:
-        add_sfx(vo_bus, st_t, seg, gain=1.0, pan=0.0)
+        i0 = int(round(st_t * 48000))
+        n = min(len(seg), n_total - i0)
+        if n > 0:
+            vo_mono[i0 : i0 + n] += seg[:n]
 
-    # High-pass gently at 75 Hz via FFmpeg for crisp vocal clarity
-    sf.write(str(vo_track_path), vo_bus, 48000, subtype="FLOAT")
-    vo_hp_path = tmp_dir / "vo_hp.wav"
+    # Broadcast vocal EQ + compression chain (warm chest, crisp 3 kHz clarity, tight dynamics)
+    vo_track_path = tmp_dir / "vo_raw.wav"
+    sf.write(str(vo_track_path), vo_mono, 48000, subtype="FLOAT")
+    vo_proc_path = tmp_dir / "vo_proc.wav"
     subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(vo_track_path), "-af", "highpass=f=75,volume=2.0dB", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", str(vo_hp_path)],
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(vo_track_path),
+            "-af",
+            "highpass=f=80,"
+            "equalizer=f=230:t=q:w=1.2:g=-2.2,"
+            "equalizer=f=3000:t=q:w=1.0:g=2.8,"
+            "equalizer=f=8500:t=q:w=0.9:g=1.4,"
+            "acompressor=threshold=-20dB:ratio=2.8:attack=8:release=120:makeup=3.0,"
+            "alimiter=limit=-2.0dB:level=disabled",
+            "-ar", "48000", "-ac", "1", "-c:a", "pcm_f32le", str(vo_proc_path),
+        ],
         check=True,
     )
-    vo_clean, _ = sf.read(str(vo_hp_path), dtype="float32")
-    if len(vo_clean) < n_total:
-        vo_clean = np.pad(vo_clean, ((0, n_total - len(vo_clean)), (0, 0)))
+    vo_m, _ = sf.read(str(vo_proc_path), dtype="float32")
+    if vo_m.ndim > 1:
+        vo_m = vo_m.mean(axis=1)
+    if len(vo_m) < n_total:
+        vo_m = np.pad(vo_m, (0, n_total - len(vo_m)))
     else:
-        vo_clean = vo_clean[:n_total]
+        vo_m = vo_m[:n_total]
+
+    # Normalize active speech RMS strictly to -16.0 dBFS (dual-mono stereo, zero -3 dB pan loss)
+    speech_mask = np.zeros(n_total, dtype=bool)
+    for st_t, en_t, _ in chunks_meta:
+        speech_mask[int(st_t * 48000) : min(n_total, int(en_t * 48000))] = True
+    vo_active = vo_m[speech_mask & (np.abs(vo_m) > 0.008)]
+    vo_rms = float(np.sqrt(np.mean(vo_active * vo_active) + 1e-12))
+    vo_m *= 10.0 ** (-16.0 / 20.0) / vo_rms
+    vo_clean = np.stack([vo_m, vo_m], axis=1)
 
     # Write SRT subtitles
     def fmt_ts(s: float) -> str:
@@ -712,20 +828,67 @@ for text, out_path in zip(texts, paths):
     srt_lines = [f"{i}\n{fmt_ts(st)} --> {fmt_ts(en)}\n{text}\n" for i, (st, en, text) in enumerate(chunks_meta, 1)]
     srt_path.write_text("\n".join(srt_lines), encoding="utf-8")
 
-    # Synthesize 1980s analog synthwave + retro terminal SFX
-    print("[AUDIO] Synthesizing 112 BPM D-minor analog synthwave + retro terminal SFX...")
+    # Synthesize 1980s analog synthwave + separate retro terminal SFX
+    print("[AUDIO] Synthesizing 112 BPM D-minor analog synthwave + separate SFX...")
     scene_starts = [c[0] for c in chunks_meta]
-    bed_sfx = synth_80s_synthwave_and_sfx(total_dur, scene_starts)
-    # Mild ducking of music bed while voice speaks (keeps speech crystal clear)
-    vo_env = np.sqrt(np.convolve(np.mean(vo_clean * vo_clean, axis=1), np.ones(4800, dtype=np.float32) / 4800.0, mode="same"))
-    duck = np.clip(1.0 - 2.6 * vo_env, 0.52, 1.0)[:, None]
-    mixed = np.clip(vo_clean + bed_sfx * duck, -0.98, 0.98)
+    music_raw, sfx_raw = synth_80s_synthwave_and_sfx(total_dur, scene_starts)
+
+    # Carve vocal speech pocket (1.0 - 4.0 kHz) out of synthwave bed via FFmpeg EQ
+    music_in = tmp_dir / "music_raw.wav"
+    music_eq_path = tmp_dir / "music_eq.wav"
+    sf.write(str(music_in), music_raw, 48000, subtype="FLOAT")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(music_in),
+            "-af",
+            "highpass=f=45,"
+            "equalizer=f=1800:t=q:w=0.85:g=-6.0,"
+            "equalizer=f=3200:t=q:w=1.0:g=-5.0,"
+            "lowpass=f=8500",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", str(music_eq_path),
+        ],
+        check=True,
+    )
+    music_eq, _ = sf.read(str(music_eq_path), dtype="float32")
+    if len(music_eq) < n_total:
+        music_eq = np.pad(music_eq, ((0, n_total - len(music_eq)), (0, 0)))
+    else:
+        music_eq = music_eq[:n_total]
+    # Re-anchor unducked music RMS to -28.5 dBFS after EQ carve
+    m_rms = float(np.sqrt(np.mean(music_eq * music_eq) + 1e-12))
+    music_eq *= 10.0 ** (-28.5 / 20.0) / m_rms
+
+    # Smooth lookahead sidechain ducking driven by voice envelope:
+    # - Music drops -9.5 dB (to ~-38 dBFS) during speech, swells gently in intro/outro gaps
+    # - SFX drops -11 dB during speech so clicks/beeps never step on a syllable
+    vo_env = _envelope_follower(vo_m * vo_m, sr=48000, attack_ms=35.0, release_ms=360.0)
+    speech_activity = np.clip((vo_env - 0.008) / 0.055, 0.0, 1.0)
+    music_duck = (1.0 - speech_activity * (1.0 - 10.0 ** (-9.5 / 20.0)))[:, None]
+    sfx_duck = (1.0 - speech_activity * (1.0 - 10.0 ** (-11.0 / 20.0)))[:, None]
+    bed_ducked = music_eq * music_duck + sfx_raw[:n_total] * sfx_duck
+
+    # Hard measured mix gate: verify narrator dominates bed by >= +15 dB during speech
+    vo_speech_db = 20.0 * math.log10(float(np.sqrt(np.mean(vo_clean[speech_mask] ** 2) + 1e-12)))
+    bed_speech_db = 20.0 * math.log10(float(np.sqrt(np.mean(bed_ducked[speech_mask] ** 2) + 1e-12)))
+    margin_db = vo_speech_db - bed_speech_db
+    print(
+        f"[AUDIO GATE] VO_speech={vo_speech_db:.1f} dBFS | Bed_speech={bed_speech_db:.1f} dBFS | "
+        f"Margin=+{margin_db:.1f} dB (target >= +15.0 dB)"
+    )
+    if margin_db < 15.0:
+        scale = 10.0 ** (-(16.5 - margin_db) / 20.0)
+        bed_ducked *= scale
+        bed_speech_db = 20.0 * math.log10(float(np.sqrt(np.mean(bed_ducked[speech_mask] ** 2) + 1e-12)))
+        margin_db = vo_speech_db - bed_speech_db
+        print(f"[AUDIO GATE] Auto-trimmed bed -> Bed_speech={bed_speech_db:.1f} dBFS | Margin=+{margin_db:.1f} dB")
+
+    mixed = np.clip(vo_clean + bed_ducked, -0.98, 0.98)
 
     pre_master = tmp_dir / "pre_master.wav"
     sf.write(str(pre_master), mixed, 48000, subtype="FLOAT")
 
-    print("[AUDIO] Running two-pass loudnorm (-14.0 LUFS / -2.0 dBTP)...")
-    two_pass_loudnorm(pre_master, vo_wav, target_i=-14.0, target_tp=-2.0, target_lra=7.0)
+    print("[AUDIO] Running two-pass loudnorm (-14.0 LUFS / -1.8 dBTP)...")
+    two_pass_loudnorm(pre_master, vo_wav, target_i=-14.0, target_tp=-1.8, target_lra=7.0)
     shutil.rmtree(tmp_dir, ignore_errors=True)
     return total_dur, chunks_meta
 

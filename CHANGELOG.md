@@ -2,6 +2,27 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.4.0] - 2026-12-24
+
+### Added
+
+- `bag wait`: waits for a process, a command line, a systemd unit, or a new log line, with a time limit (exit 124).
+- `bag fleet diff <path>`: checksum comparison of a file or folder across the hosts.
+- `bag floor`: read-only summary of a benchmark contest folder (`floor` in the config).
+- `bag fleet status` shows swap, every disk, wired link speed, CPU temperature, and failed units, and marks what needs a look. `fleet.status_hosts` adds hosts that `pick` never chooses.
+
+### Changed
+
+- `bag scrub` is about 9 times faster: a rule's regex runs only on lines that hold one of its fixed strings. Redaction uses the same shortcut.
+- Every command starts faster: only the parser of the chosen command is built, and Python skips `site`.
+- `bag` without a command prints the command list and exits 0.
+- `bag fleet status` gives up on a host after a hard time limit.
+
+### Fixed
+
+- An empty `.git` folder in a parent directory (such as `/tmp/.git`) no longer counts as a checkout.
+- `bag fleet pick` saw 0 MB of RAM on kernels without `MemAvailable` (WSL1).
+
 ## [2.3.0] - 2026-12-23
 
 ### Added

@@ -1,4 +1,4 @@
-## Discovery and efficiency rule (Cap'n Jules' Bag of Tricks v2.2)
+## Discovery and efficiency rule (Cap'n Jules' Bag of Tricks v2.4)
 
 Before running `find`, `ls -R`, SSH directory sweeps, raw `git diff`, whole-file reads, or dumping JSON blobs and build logs:
 
@@ -25,7 +25,10 @@ Before running `find`, `ls -R`, SSH directory sweeps, raw `git diff`, whole-file
 21. Go from a traceback or compiler error to the failing lines: `bag err <file|->`
 22. Check a systemd unit and its log: `bag svc <unit>` (no unit lists the failed ones)
 23. Check cores, RAM, swap, GPU, and disks of this machine: `bag sys`
-24. Respect danger flags (`[runs-on-h]`, `[paid-api]`, `[live-write]`, `[desktop-control]`). Never pass `-h` to a `[runs-on-h]` script.
+24. Wait for a process, unit, or log line instead of a `sleep` or `pgrep -f` loop: `bag wait pid <N>`, `bag wait cmd <regex>`, `bag wait unit <name>`, `bag wait log <file> <regex>` (`-t` seconds, exit 124 when time is up)
+25. Check every machine at once: `bag fleet status`; compare a file or folder across them: `bag fleet diff <path>`
+26. Get the state of a benchmark contest folder: `bag floor [project]`
+27. Respect danger flags (`[runs-on-h]`, `[paid-api]`, `[live-write]`, `[desktop-control]`). Never pass `-h` to a `[runs-on-h]` script.
 
 Optional companion CLIs (use when installed on `PATH`):
 - `ast-grep` for AST-aware code search and rewrites

@@ -108,6 +108,20 @@ def test_help_lists_every_command_once(capsys: pytest.CaptureFixture[str]) -> No
         assert name in cli.PLUGINS or hasattr(cli, f"_cmd_{name}")
 
 
+def test_no_command_prints_the_list(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli_main([]) == 0
+    assert "  slice" in capsys.readouterr().out
+
+
+def test_empty_git_folder_is_not_a_checkout(proj: Path) -> None:
+    from bag_of_tricks.safety import git_root
+
+    (proj.parent / ".git").mkdir()  # what some sandboxes leave behind
+    assert git_root(proj) != proj.parent
+    (proj / ".git").write_text("gitdir: elsewhere\n")  # a linked worktree
+    assert git_root(proj / "sub") == proj
+
+
 # --- slice -----------------------------------------------------------------------
 
 def test_slice_one_two_and_range(proj: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -100,6 +100,52 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     )),
 ]
 
+# Text that every match of a rule must contain, folded with fold(). Looking for it first is far
+# cheaper than running the pattern. Every rule needs an entry.
+_KEY_LITERALS = tuple(
+    f"{a}{sep}{b}" for a, b in (
+        ("api", "key"), ("api", "secret"), ("secret", "key"), ("access", "key"), ("access", "token"),
+        ("auth", "token"), ("client", "secret"), ("db", "password"), ("private", "key"),
+    ) for sep in ("", "_", "-")
+)
+RULE_LITERALS: dict[str, tuple[str, ...]] = {
+    "private-key": ("private key",),
+    "anthropic-key": ("sk-ant-",),
+    "openai-key": ("sk-",),
+    "github-token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
+    "gitlab-token": ("glpat-",),
+    "aws-access-key": ("akia", "asia"),
+    "aws-secret-key": ("aws_secret_access_key",),
+    "google-api-key": ("aiza",),
+    "stripe-key": ("k_live_",),
+    "slack-token": ("xox", "xapp-"),
+    "npm-token": ("npm_",),
+    "huggingface-token": ("hf_",),
+    "telegram-bot-token": (":aa",),
+    "jwt": (".eyj",),
+    "url-credentials": ("://",),
+    "generic-secret-assign": _KEY_LITERALS,  # covers _authtoken
+    "password-assign": ("password", "passwd"),
+    "env-secret-assign": ("key=", "secret=", "token=", "password=", "passwd="),
+}
+
+
+def fold(text: str) -> str:
+    """Lower case the way `(?i)` compares: a dotted, dotless, or long-s letter equals the plain one.
+
+    Newlines stay where they are, so line numbers in the folded text fit the original.
+    """
+    if text.isascii():
+        return text.lower()
+    return text.casefold().replace("\u0307", "").replace("\u0131", "i")
+
+
+def rules_for(folded: str) -> list[tuple[str, re.Pattern[str]]]:
+    """The patterns that can match a text, given the text folded with fold()."""
+    return [(rule, rx) for rule, rx in SECRET_PATTERNS
+            if any(lit in folded for lit in RULE_LITERALS[rule])]
+
+
 PLACEHOLDER_HINTS = ("example", "placeholder", "your_", "your-", "replace_me", "changeme", "dummy", "xxxx", "000000", "redacted")
 ALLOW_PRAGMA = "bag-scrub: allow"
 
@@ -121,7 +167,7 @@ def find_secrets(line: str) -> list[tuple[str, re.Match[str]]]:
         return []
     out: list[tuple[str, re.Match[str]]] = []
     taken: list[tuple[int, int]] = []
-    for rule, rx in SECRET_PATTERNS:
+    for rule, rx in rules_for(fold(line)):
         for m in rx.finditer(line):
             val = secret_value(m)
             if is_placeholder(val):
@@ -163,8 +209,11 @@ def redact(text: str) -> str:
     """
     if not text:
         return text
+    rules = rules_for(fold(text))
+    if not rules:
+        return text
     text = _KEY_BLOCK_RE.sub(_mask_key_block, text)
-    for _rule, rx in SECRET_PATTERNS:
+    for _rule, rx in rules:
         text = rx.sub(_mask_match, text)
     return text
 
@@ -270,6 +319,16 @@ def git_cmd(repo: Path | str, *args: str) -> list[str]:
     flags = GIT_SAFE_FLAGS.get(args[at], ()) if at < len(args) else ()
     return ["git", *GIT_SAFE_OPTS, *_filter_overrides(repo), "-C", str(repo),
             *args[: at + 1], *flags, *args[at + 1:]]
+
+
+def git_root(folder: Path) -> Path | None:
+    """Nearest git checkout at or above a folder. An empty `.git` folder, which some sandboxes
+    leave behind in /tmp, does not make one."""
+    for d in (folder, *folder.parents):
+        mark = d / ".git"
+        if mark.is_file() or (mark / "HEAD").exists():
+            return d
+    return None
 
 
 def safe_ssh_target(target: str) -> bool:

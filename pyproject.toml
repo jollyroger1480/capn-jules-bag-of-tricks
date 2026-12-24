@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "capn-jules-bag-of-tricks"
-version = "2.3.0"
+version = "2.4.0"
 description = "Zero-dependency fleet location DB, static tool index, context pack, AST codemap/slicer/diff, JSON peeker, log compactor, ports snapshot, media card, flock guard, fleet ops & secret scrubber for AI agents."
 readme = "README.md"
 license = {text = "MIT"}

@@ -1,4 +1,4 @@
-# Cap'n Jules' Bag of Tricks (v2.2)
+# Cap'n Jules' Bag of Tricks (v2.4)
 
 ![Cap'n Jules' Bag of Tricks](media/hero_pirate_bag_banner.png)
 
@@ -56,7 +56,11 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | `bag ports [--top N]` | Prints listening TCP ports (`ss -tulpn` with `/proc/net/tcp` and `tcp6` fallback), top active CPU/RAM processes without kernel/idle noise, and AMD/NVIDIA GPU busy percentage. |
 | `bag media <file>` | Prints a 4-line `ffprobe` spec card (resolution, CFR/VFR FPS, codec, profile@level, H.264 Annex A bitrate check, color/pix_fmt, duration, size, audio, subtitle languages), plus optional `--sheet OUT.jpg` (4x4 grid) and `--crop OUT.png [--at SEC]`. |
 | `bag guard [opts] -- <cmd>` | Holds a `flock` mutex in the parent across `subprocess.run()` (avoiding Python 3 PEP 446 `O_CLOEXEC` lock drops), applies `nice -n 15` and `ionice -c 3`, and waits for `--min-free-mb` RAM. |
-| `bag fleet status \| pick \| sync` | Probes awake SSH hosts in parallel, picks the quietest box with `pick`, and runs dry-run-first `rsync` (`--apply` to transfer) that excludes secrets and caches. |
+| `bag wait pid \| cmd \| unit \| log` | Waits until a process ends, a systemd unit stops (or starts, `--active`), or a new log line matches a regex. `cmd` never matches the shell that asks, unlike a `pgrep -f` loop. Exits 124 when `-t` seconds (default 600) are over. |
+| `bag fleet status` | One parallel SSH sweep with a hard limit per host (`--timeout`, default 8 s): load, RAM, swap, disks, wired link speed, CPU temperature, failed units. Lines with `!` need a look. |
+| `bag fleet diff <path>` | Compares one file or folder with its copy on every host by checksum and names the files that differ. Exits 1 when any host differs or could not be checked. |
+| `bag fleet pick \| sync` | `pick` names the quietest box, `sync` runs dry-run-first `rsync` (`--apply` to transfer) that excludes secrets and caches. |
+| `bag floor [project...]` | Read-only page over a benchmark contest folder: accepted commit, queue, last verdicts with reasons, open cards, referee order, copy problems, gate logs. Needs `floor.root` in the config. |
 | `bag scrub [path]` | Pre-commit secret and custom blocklist scanner (redacted output, non-zero exit) plus `--clean-junk` for `__pycache__`, `*.bak`, and `*.swp`. Files it could not scan (too big, unreadable) are always listed; they fail the scan with `--staged` or `--strict`. End a line with `bag-scrub: allow` to accept a deliberate fake. |
 | `bag hooks install [repo]` | Installs idempotent `pre-commit` (`bag scrub --staged .`) and `post-commit`/`post-merge` (background `bag map`) git hooks. A hook that is a symlink or not a shell script is left alone, named in the output, and makes the command exit 1. |
 | `bag hooks agent` | Prints how to wire the hint hook into an AI agent. Changes nothing. |
@@ -85,6 +89,9 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | Read a log you already have | `bag log` |
 | Find out why a service is down | `bag svc <unit>` |
 | Check this machine before a heavy job | `bag sys` |
+| Check every machine at once | `bag fleet status` |
+| See whether a script is the same everywhere | `bag fleet diff <path>` |
+| Wait for a job without a sleep loop | `bag wait` |
 | Review changes, then check for leaks | `bag diff`, `bag scrub .` |
 
 ### Static danger flags (never runs `-h`)
@@ -209,6 +216,7 @@ The caller comes from environment variables that agents set, such as `CLAUDECODE
 
 ## Multi-Host Fleet Tools (`bag fleet`, `fleet-drift`, `fleet-pick`)
 
+- **Spare hosts:** list machines that `status` and `diff` should cover but `pick` must never choose under `fleet.status_hosts`. On a host that is timing a benchmark, `diff` hashes at most 50 MB.
 - **`bag fleet status` / `bag fleet pick` / `bag fleet sync`:** Parallel SSH probe, timing-aware host picker, and `--dry-run`-first `rsync` distributor. Configure `fleet.timing_locks`, `fleet.timing_units`, `fleet.timing_loops`, and `fleet.timing_tools` in `~/.config/bag-of-tricks/config.json` so `bag fleet pick` never disturbs a machine holding an exclusive benchmark lock (exiting `75` / `EX_TEMPFAIL` when every awake host is timing, while keeping idle canary hosts eligible).
 - **`fleet/fleet-drift` (`fleet/fleet-drift.example.toml`):** Full manifest-driven fleet file sync with MD5 read-back verification, newer-file conflict protection, git dirty/recent-edit settle guards, nightly incremental ledger (`--auto` / `--verify` / `--status`), toolchain version comparison (`--toolchain`), and aged scratch cleanup (`--sweep`).
 - **`fleet/fleet-pick/fleet_pick.py` (`fleet/fleet-pick/fleet-pick.example.toml`):** Policy-based host ranker and isolated remote job runner (`fleet_pick.py run --kind test --sync . -- pytest -q`) that reserves slots locally, takes a shared `LOCK_SH` on benchmark lock files so timing never starts mid-job, streams output, and reaps orphan subprocesses + scratch trees on exit or disconnect.

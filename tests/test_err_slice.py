@@ -18,6 +18,7 @@ from bag_of_tricks.err_slice import slice_errors
 def proj(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "proj"
     (root / ".git").mkdir(parents=True)
+    (root / ".git" / "HEAD").touch()
     (root / "src").mkdir()
     (root / "src" / "app.py").write_text(
         "import json\n\n\ndef outer(x):\n    return inner(x)\n\n\n" + "# pad\n" * 20 + "def inner(x):\n    y = x + 1\n    return y / 0\n"

@@ -512,3 +512,41 @@ def test_remote_scan_script_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert ok and {r["name"]: r["desc"] for r in rows} == {"plain": 'Project on my "box"', "titled": "A title"}
     again, ok = scan_ssh_host(host, prev_map={r["path"]: r for r in rows}, **options)
     assert ok and again == rows
+
+
+# --- rule literals -----------------------------------------------------------------
+
+def _twins(char: str) -> str:
+    """Every character that `(?i)` takes for this one."""
+    import re
+
+    rx = re.compile(re.escape(char), re.I)
+    return "".join(c for c in map(chr, range(0x3000)) if rx.fullmatch(c))
+
+
+def test_folding_agrees_with_ignorecase() -> None:
+    from bag_of_tricks.safety import fold
+
+    for char in "abcdefghijklmnopqrstuvwxyz_-=":
+        assert {fold(t) for t in _twins(char)} == {char}
+
+
+def test_every_rule_has_literals_and_still_fires() -> None:
+    from bag_of_tricks.safety import RULE_LITERALS, SECRET_PATTERNS, find_secrets
+
+    assert set(RULE_LITERALS) == {rule for rule, _ in SECRET_PATTERNS}
+    run = "Ab1" * 14
+    samples = {
+        "private-key": "-----BEGIN RSA " + "PRIVATE KEY-----", "anthropic-key": "sk-ant-" + run,
+        "openai-key": "sk-proj-" + run, "github-token": "ghs_" + run, "gitlab-token": "glpat-" + run,
+        "aws-access-key": "ASIA" + "ABCDEFGH12345678", "aws-secret-key": "=".join(["AWS_SECRET_ACCESS_KEY", run[:40]]),
+        "google-api-key": "AIza" + run[:35], "stripe-key": "rk_live_" + run, "slack-token": "xapp-" + run,
+        "npm-token": "npm_" + run[:36], "huggingface-token": "hf_" + run, "telegram-bot-token": "123456789:AA" + run,
+        "jwt": ".".join(["eyJ" + run, "eyJ" + run, run]), "url-credentials": "db://me:" + "hunter2hunter@host",
+        "password-assign": "PassWd = " + repr("hunter2hunter"), "env-secret-assign": "MY_APIKEY=" + run,
+    }
+    for rule, text in samples.items():
+        assert [r for r, _ in find_secrets(text)] == [rule], rule
+    for word in ("api_key", "apiSecret", "secret-key", "access_key", "accessToken", "auth-token", "client_secret",
+                 "db_password", "privateKey", "_authToken"):
+        assert find_secrets(f"{word}: '{run}'"), word

@@ -228,6 +228,7 @@ def test_run_test_uses_the_repos_own_command(tmp_path: Path, monkeypatch, capsys
     from bag_of_tricks.cli import main as cli_main
 
     (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").touch()
     (tmp_path / "sub").mkdir()
     (tmp_path / "Makefile").write_text("test:\n\t@echo ran in $(CURDIR) with $(MORE)\n")
     monkeypatch.chdir(tmp_path / "sub")
@@ -241,6 +242,7 @@ def test_run_test_without_a_known_command(tmp_path: Path, monkeypatch, capsys) -
     from bag_of_tricks.cli import main as cli_main
 
     (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").touch()
     (tmp_path / "Makefile").write_text("build:\n\ttouch built\n")
     monkeypatch.chdir(tmp_path)
     assert cli_main(["run", "--test"]) == 2

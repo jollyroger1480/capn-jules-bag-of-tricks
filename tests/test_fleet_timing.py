@@ -66,5 +66,5 @@ def test_bag_fleet_pick_skips_timing_hosts_and_exits_75_when_all_timing(
 
 
 def test_probe_local_executes_cleanly() -> None:
-    row = fleet_ops._probe_local("hub", {"timing_locks": [], "timing_tools": ["bench_floor"]})
+    row = fleet_ops.ask_host(None, fleet_ops.fill_config(fleet_ops.PROBE_TEMPLATE, {"timing_locks": [], "timing_tools": ["bench_floor"]}))
     assert row["online"] is True and row["cpus"] >= 1 and "timing" in row

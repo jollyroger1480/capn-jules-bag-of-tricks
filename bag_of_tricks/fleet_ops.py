@@ -1,8 +1,8 @@
 """Multi-machine Linux fleet health, timing-aware host picker, and safe rsync helper (`bag fleet`).
 
 Designed for people running 2-6 Linux boxes (desktop, archive server, build box, laptop):
-  - Probes local + configured ssh_hosts in parallel (2s timeout, skips asleep hosts, no WoL)
-  - Reports load average, CPU count, free RAM, disk usage %, optional GPU busy/temp, and active timing sessions
+  - Asks all hosts at once over one ssh connection each, with a hard time limit (no Wake-on-LAN)
+  - Reports load, RAM, swap, disks, wired link speed, CPU heat, failed units, GPU, and timing sessions
   - Follows the shared benchmark timing rule: never disturbs a host holding an exclusive timing lock,
     an active drain referee unit, or a live referee/triage timing process (waiting canary units stay eligible)
   - Safe rsync distribution with --dry-run default and automatic secret/cache exclusions
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import load_config
-from .safety import SECRET_GLOBS, python_cmd, safe_ssh_target
+from .safety import SECRET_GLOBS, python_cmd, redact, safe_ssh_target, strip_control
 
 EX_TEMPFAIL = 75
 
@@ -120,7 +120,8 @@ def timing_session(
     )
 
 
-PROBE_TEMPLATE = r"""
+# Scripts sent to a host start with this part: `_timing_reason(FLEET_CFG)` over there.
+TIMING_PY = r"""
 import json, os, shutil, subprocess
 from pathlib import Path
 
@@ -199,25 +200,31 @@ def _timing_reason(fcfg):
                             stem = stem[:-5]
                 return "triage running" if (sub == "triage" or stem.endswith("-triage")) else "referee running"
     return None
+"""
 
+PROBE_TEMPLATE = TIMING_PY + r"""
 load1, load5, _ = os.getloadavg()
 cpus = os.cpu_count() or 1
-mem_total = mem_avail = 0
+mem_total = mem_avail = swap_total = swap_free = 0
 try:
     for ln in Path("/proc/meminfo").read_text().splitlines():
         if ln.startswith("MemTotal:"):
             mem_total = int(ln.split()[1]) // 1024
-        elif ln.startswith("MemAvailable:"):
+        elif ln.startswith(("MemFree:", "MemAvailable:")):  # WSL1 has no MemAvailable; it comes second
             mem_avail = int(ln.split()[1]) // 1024
+        elif ln.startswith("SwapTotal:"):
+            swap_total = int(ln.split()[1]) // 1024
+        elif ln.startswith("SwapFree:"):
+            swap_free = int(ln.split()[1]) // 1024
 except OSError:
     pass
 
-du = shutil.disk_usage("/")
-disk_pct = round((du.used / max(1, du.total)) * 100.0, 1)
-data_pct = None
-if Path("/data").is_dir():
-    ddu = shutil.disk_usage("/data")
-    data_pct = round((ddu.used / max(1, ddu.total)) * 100.0, 1)
+def _used_pct(path):  # as `df` counts it: blocks reserved for root are not free
+    du = shutil.disk_usage(path)
+    return round(100.0 * du.used / max(1, du.used + du.free), 1)
+
+disk_pct = _used_pct("/")
+data_pct = _used_pct("/data") if Path("/data").is_dir() else None
 
 gpu = None
 for card in sorted(Path("/sys/class/drm").glob("card[0-9]/device/gpu_busy_percent")):
@@ -237,7 +244,57 @@ if gpu is None and shutil.which("nvidia-smi"):
     except Exception:
         pass
 
+def _health():
+    # Only for `bag fleet status`: other full disks, wired link speed, CPU heat, failed units.
+    disks, seen = {}, set()
+    for ln in Path("/proc/mounts").read_text(errors="replace").splitlines():
+        dev, mount, fs = ln.split()[:3]
+        if dev.startswith("/dev/") and dev not in seen and fs not in ("squashfs", "iso9660") and "/boot" not in mount:
+            seen.add(dev)
+            try:
+                disks[mount.replace("\\040", " ")] = _used_pct(mount.replace("\\040", " "))
+            except OSError:
+                pass
+    links = {}  # Mb/s; "wifi" for a wireless link, None for a card that does not say
+    for nic in Path("/sys/class/net").iterdir():
+        try:
+            if not (nic / "device").exists() or (nic / "operstate").read_text().strip() != "up":
+                continue
+            wifi = (nic / "phy80211").exists() or (nic / "wireless").exists()
+            links[nic.name] = "wifi" if wifi else None
+            if not wifi and int((nic / "speed").read_text()) > 0:
+                links[nic.name] = int((nic / "speed").read_text())
+        except (OSError, ValueError):
+            pass
+    heat = []
+    for chip in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if (chip / "name").read_text().strip() in ("coretemp", "k10temp", "zenpower"):
+                heat += [int(t.read_text()) // 1000 for t in chip.glob("temp*_input")]
+        except (OSError, ValueError):
+            pass
+    env = {**os.environ, "LC_ALL": "C"}
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    asked, failed = [], []
+    for scope in ("system", "user"):
+        try:
+            asked.append((scope, subprocess.Popen(
+                ["systemctl", f"--{scope}", "--failed", "--plain", "--no-legend", "--no-pager"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, env=env)))
+        except OSError:
+            pass
+    for scope, proc in asked:
+        try:
+            out = proc.communicate(timeout=3)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            failed.append(f"{scope}: systemctl gave no answer")
+            continue
+        failed += [("user:" if scope == "user" else "") + ln.split()[0] for ln in out.splitlines() if ln.strip()]
+    return {"disks": disks, "links": links, "cpu_temp_c": max(heat, default=None), "failed_units": failed}
+
 print(json.dumps({
+    **(_health() if FLEET_CFG.get("health") else {}),
     "online": True,
     "load1": round(load1, 2),
     "load5": round(load5, 2),
@@ -245,6 +302,8 @@ print(json.dumps({
     "load_ratio": round(load1 / max(1, cpus), 3),
     "mem_total_mb": mem_total,
     "mem_avail_mb": mem_avail,
+    "swap_total_mb": swap_total,
+    "swap_free_mb": swap_free,
     "root_disk_pct": disk_pct,
     "data_disk_pct": data_pct,
     "gpu": gpu,
@@ -253,77 +312,82 @@ print(json.dumps({
 """
 
 
-def _build_probe_py(fleet_cfg: dict[str, Any] | None = None) -> str:
+def fill_config(template: str, fleet_cfg: dict[str, Any] | None = None, *, health: bool = False) -> str:
+    """A script for a host, with the timing rules of the config written into it."""
     safe_cfg = {
+        "health": health,
         "timing_locks": list((fleet_cfg or {}).get("timing_locks") or []),
         "timing_units": list((fleet_cfg or {}).get("timing_units") or []),
         "timing_loops": list((fleet_cfg or {}).get("timing_loops") or []),
         "timing_tools": list((fleet_cfg or {}).get("timing_tools") or []),
     }
-    return PROBE_TEMPLATE.replace("__FLEET_CFG_JSON__", repr(safe_cfg))
+    return template.replace("__FLEET_CFG_JSON__", repr(safe_cfg))
 
 
-PROBE_PY = _build_probe_py()
+def ask_host(target: str | None, script: str, *, connect_sec: int = 2, limit_sec: float = 6) -> dict[str, Any]:
+    """Run a Python script on a host (None: this one) and read the JSON object it prints.
 
-
-def _probe_local(host_name: str, fleet_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    script = _build_probe_py(fleet_cfg)
+    One ssh connection, and never longer than `limit_sec`. A host without an answer comes back
+    as `online: False` and an `error`; `reachable: True` there means ssh itself worked.
+    """
+    if target is None:
+        cmd = [*python_cmd(), "-"]
+    elif not safe_ssh_target(target):
+        return {"online": False, "error": "bad ssh_target in config"}
+    else:
+        cmd = ["ssh", "-o", f"ConnectTimeout={int(connect_sec)}", "-o", "BatchMode=yes", "--", target,
+               "nice", "-n", "19", "python3", "-I", "-"]
     try:
-        r = subprocess.run([*python_cmd(), "-"], input=script, capture_output=True, text=True, timeout=5)
-        if r.returncode == 0 and r.stdout.strip():
-            data = json.loads(r.stdout)
-            data["host"] = host_name
-            data["local"] = True
-            return data
-    except Exception as exc:
-        return {"host": host_name, "local": True, "online": False, "error": str(exc)}
-    return {"host": host_name, "local": True, "online": False}
-
-
-def _probe_ssh(host_name: str, ssh_target: str, timeout_sec: int, fleet_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    if not safe_ssh_target(ssh_target):
-        return {"host": host_name, "ssh_target": ssh_target, "local": False, "online": False,
-                "error": "bad ssh_target in config"}
-    script = _build_probe_py(fleet_cfg)
+        r = subprocess.run(cmd, input=script, capture_output=True, text=True, errors="replace", timeout=limit_sec)
+    except subprocess.TimeoutExpired:
+        return {"online": False, "error": f"no answer in {limit_sec:g}s"}
+    except OSError as exc:
+        return {"online": False, "error": str(exc)}
     try:
-        r = subprocess.run(
-            [
-                "ssh", "-o", f"ConnectTimeout={int(timeout_sec)}",
-                "-o", "BatchMode=yes", "--", ssh_target,
-                "nice", "-n", "19", "python3", "-I", "-",
-            ],
-            input=script, capture_output=True, text=True, timeout=max(5, timeout_sec + 4),
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            data = json.loads(r.stdout)
-            data["host"] = host_name
-            data["ssh_target"] = ssh_target
-            data["local"] = False
-            return data
-    except Exception:
-        pass
-    return {"host": host_name, "ssh_target": ssh_target, "local": False, "online": False}
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        return data
+    said = strip_control(redact(" ".join((r.stderr or "").split())))[:120]
+    return {"online": False, "reachable": target is None or r.returncode != 255, "error": said or f"exit {r.returncode}"}
 
 
-def probe_fleet(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    cfg = cfg or load_config()
+def fleet_hosts(cfg: dict[str, Any], *, extra: bool = False) -> list[tuple[str, str | None]]:
+    """(name, ssh target) of every host, this machine first with target None.
+
+    `extra` adds `fleet.status_hosts`: hosts to look at that never get work or an index scan.
+    """
     lcfg = cfg["locations"]
-    fcfg = cfg.get("fleet") or {}
-    local_host = str(lcfg.get("local_host") or "local")
-    timeout_sec = int(lcfg.get("ssh_timeout_sec") or 2)
-    ssh_hosts = lcfg.get("ssh_hosts") or []
+    hosts: dict[str, str | None] = {str(lcfg.get("local_host") or "local"): None}
+    listed = [*(lcfg.get("ssh_hosts") or []), *((cfg.get("fleet") or {}).get("status_hosts") or [] if extra else [])]
+    for h in listed:
+        h = h if isinstance(h, dict) else {"ssh_target": h}
+        name = str(h.get("name") or h.get("ssh_target") or "")
+        if name:
+            hosts.setdefault(name, str(h.get("ssh_target") or name))
+    return list(hosts.items())
 
-    results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, 1 + len(ssh_hosts))) as pool:
-        futs = [pool.submit(_probe_local, local_host, fcfg)]
-        for h in ssh_hosts:
-            hname = str(h.get("name") or h.get("ssh_target") or "")
-            target = str(h.get("ssh_target") or hname)
-            if target:
-                futs.append(pool.submit(_probe_ssh, hname, target, timeout_sec, fcfg))
-        for fut in futs:
-            results.append(fut.result())
-    return results
+
+def ask_fleet(cfg: dict[str, Any], hosts: list[tuple[str, str | None]], script: str, *, limit_sec: float = 6) -> list[dict[str, Any]]:
+    """`ask_host` on every host at once; the rows come back in the order of `hosts`."""
+    connect = int(cfg["locations"].get("ssh_timeout_sec") or 2)
+
+    def ask(host: tuple[str, str | None]) -> dict[str, Any]:
+        name, target = host
+        where = {"host": name, "local": target is None, **({"ssh_target": target} if target else {})}
+        return {**ask_host(target, script, connect_sec=connect, limit_sec=limit_sec), **where}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(hosts))) as pool:
+        return list(pool.map(ask, hosts))
+
+
+def probe_fleet(cfg: dict[str, Any] | None = None, *, health: bool = False, limit_sec: float = 6) -> list[dict[str, Any]]:
+    """Load, memory, disks, and timing state of every host; `health` adds the slower checks and
+    the hosts in `fleet.status_hosts`."""
+    cfg = cfg or load_config()
+    script = fill_config(PROBE_TEMPLATE, cfg.get("fleet"), health=health)
+    return ask_fleet(cfg, fleet_hosts(cfg, extra=health), script, limit_sec=limit_sec)
 
 
 def _num(value: Any, default: float) -> float:

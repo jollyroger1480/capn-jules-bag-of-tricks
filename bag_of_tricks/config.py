@@ -50,10 +50,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "overrides_file": str(CONFIG_DIR / "overrides.json"),
     },
     "fleet": {
+        "status_hosts": [],  # ssh names shown by `fleet status` and `diff`, never indexed or picked
         "timing_locks": [],
         "timing_units": [],
         "timing_loops": [],
         "timing_tools": [],
+    },
+    "floor": {
+        "root": "",  # folder with one folder per project; `bag floor` is off without it
+        "tools_dir": "",  # folder that holds the perf_floor package (optional)
+        "branch": "floor",  # branch of the accepted code
     },
 }
 

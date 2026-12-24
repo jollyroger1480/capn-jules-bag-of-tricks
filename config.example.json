@@ -68,6 +68,9 @@
     "overrides_file": "~/.config/bag-of-tricks/overrides.json"
   },
   "fleet": {
+    "status_hosts": [
+      "spare-laptop"
+    ],
     "timing_locks": [
       "~/bench-floor/.floor-referee.lock"
     ],
@@ -81,5 +84,10 @@
       "bench_floor",
       "bench-floor"
     ]
+  },
+  "floor": {
+    "root": "",
+    "tools_dir": "",
+    "branch": "floor"
   }
 }

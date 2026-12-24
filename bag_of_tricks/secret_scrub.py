@@ -21,16 +21,19 @@ import stat
 import subprocess
 import tempfile
 from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 
 from .config import CONFIG_DIR
 from .safety import (
-    SECRET_PATTERNS,
+    RULE_LITERALS,
     find_secrets,
+    fold,
     git_cmd,
     is_secret_name,
     mask,
+    rules_for,
     secret_value,
     strip_control,
 )
@@ -82,41 +85,29 @@ def _scan_text(
     block_terms: list[str],
     secret_hits: list[dict[str, Any]],
 ) -> None:
-    """Whole-text regex pass to find candidate lines, then an exact per-line check."""
-    starts = [0]
-    pos = text.find("\n")
-    while pos != -1:
-        starts.append(pos + 1)
-        pos = text.find("\n", pos + 1)
-
-    def line_of(offset: int) -> int:
-        return bisect_right(starts, offset)
-
-    def line_text(lineno: int) -> str:
-        st = starts[lineno - 1]
-        en = starts[lineno] - 1 if lineno < len(starts) else len(text)
-        return text[st:en]
+    """Find the lines that hold a rule's literal text, then check each of those lines exactly."""
+    lines = text.split("\n")
+    folded = fold(text)
+    starts = list(accumulate((len(ln) + 1 for ln in folded.split("\n")), initial=0))
 
     candidates: set[int] = set()
-    for _rule, rx in SECRET_PATTERNS:
-        for m in rx.finditer(text):
-            candidates.add(line_of(m.start()))
+    for literal in {lit for rule, _rx in rules_for(folded) for lit in RULE_LITERALS[rule]}:
+        at = folded.find(literal)
+        while at != -1:
+            lineno = bisect_right(starts, at)
+            candidates.add(lineno)
+            at = folded.find(literal, starts[lineno])  # one hit per line is enough
     for lineno in sorted(candidates):
-        for rule_name, m in find_secrets(line_text(lineno)):
+        for rule_name, m in find_secrets(lines[lineno - 1]):
             # Mask the value so the report itself never leaks the secret.
             secret_hits.append({"file": rel, "line": lineno, "rule": rule_name, "snippet": mask(secret_value(m))})
 
-    if block_terms:
-        low = text.lower()
-        for bt in block_terms:
-            seen: set[int] = set()
-            at = low.find(bt)
-            while at != -1:
-                lineno = line_of(at)
-                if lineno not in seen:
-                    seen.add(lineno)
-                    secret_hits.append({"file": rel, "line": lineno, "rule": "blocklist-term", "snippet": bt[:2] + "***"})
-                at = low.find(bt, at + len(bt))
+    low = text.lower() if block_terms else ""
+    for term in block_terms:
+        if term in low:
+            for lineno, line in enumerate(lines, 1):
+                if term in line.lower():
+                    secret_hits.append({"file": rel, "line": lineno, "rule": "blocklist-term", "snippet": term[:2] + "***"})
 
 
 def _decode(raw: bytes) -> str:

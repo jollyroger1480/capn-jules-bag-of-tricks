@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .log_compact import ERROR_LINE_RE, _clean_raw_lines, _traceback_ends
-from .safety import inside, redact, strip_control
+from .safety import git_root, inside, redact, strip_control
 from .slicer import secret_error, slice_lines
 
 PY_RE = re.compile(r'\s*File "([^"]+)", line (\d+)')
@@ -91,7 +91,7 @@ def _open_error(path: Path, root: Path) -> str | None:
 def slice_errors(raw: str, *, cwd: Path | None = None, context: int = 4, frames: int = 3) -> dict[str, Any]:
     """Error lines plus the source around the first `frames` places inside the project."""
     here = (cwd or Path.cwd()).resolve()
-    root = next((d for d in (here, *here.parents) if (d / ".git").exists()), here)
+    root = git_root(here) or here
     lines = _clean_raw_lines(raw[-MAX_INPUT:])
     messages = _messages(lines)
     shown: list[dict[str, Any]] = []

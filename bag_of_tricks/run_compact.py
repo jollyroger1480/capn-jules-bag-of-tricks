@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 
 from . import config
 from .log_compact import ERROR_LINE_RE, _clean_raw_lines, _dedupe_adjacent, _traceback_ends
-from .safety import file_tokens, private_dir, redact, strip_control, write_private
+from .safety import file_tokens, git_root, private_dir, redact, strip_control, write_private
 
 # A line made only of rule/dot characters, with or without a percentage: "....  [ 50%]".
 NOISE_RE = re.compile(r"[\s.\-_=*#>|/\\+~]{3,}(?:\[?\s*\d{1,3}%\]?)?\s*")
@@ -292,7 +292,7 @@ def _test_command(extra: list[str]) -> tuple[list[str], Path] | None:
     from .ctx_pack import detect_test_commands
 
     here = Path.cwd()
-    root = next((d for d in (here, *here.parents) if (d / ".git").exists()), here)
+    root = git_root(here) or here
     for folder in dict.fromkeys((here, root)):
         for line in detect_test_commands(folder):
             words = shlex.split(line)

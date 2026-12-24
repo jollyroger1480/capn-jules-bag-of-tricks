@@ -39,6 +39,7 @@ COMMANDS: dict[str, dict[str, str]] = {
     },
     "Run": {
         "run": "Run a command and print only its result, errors, and tail",
+        "wait": "Wait for a process, a systemd unit, or a line in a log, with a time limit",
         "guard": "Run a heavy command under a lock + nice/ionice/RAM guard",
         "ports": "Listening TCP ports, top processes & GPU snapshot",
         "svc": "State of a systemd unit and its last relevant log lines",
@@ -46,10 +47,11 @@ COMMANDS: dict[str, dict[str, str]] = {
         "bench": "Reproducible local token & latency benchmark",
     },
     "Fleet and setup": {
-        "fleet": "Multi-machine health, load picker & safe rsync (status, pick, sync)",
+        "fleet": "Multi-machine health, load picker, file compare & safe rsync (status, pick, diff, sync)",
         "refresh": "Refresh location, tool & FTS5 indexes",
         "doctor": "Check indexes, broken symlinks, disk & fleet",
         "init": "Write starter config.json if not present",
+        "floor": "Benchmark floor on one page: accepted code, queue, verdicts, cards, copies, gate logs (read-only)",
         "stats": "How often bag ran, for whom, and the tokens it saved (local only)",
     },
     "Safety": {
@@ -58,7 +60,8 @@ COMMANDS: dict[str, dict[str, str]] = {
     },
 }
 
-# Commands whose module supplies its own cli_args(parser) and cli_run(args).
+# Commands whose module supplies its own cli_args(parser) and cli_run(args), or
+# cli_run(args, cfg) for one that is also in NEEDS_CONFIG.
 PLUGINS = {
     "run": "run_compact",
     "recent": "recent",
@@ -70,9 +73,11 @@ PLUGINS = {
     "svc": "svc_status",
     "sys": "box_facts",
     "stats": "usage",
+    "wait": "wait_for",
+    "floor": "floor_view",
 }
 
-NEEDS_CONFIG = {"find", "tool", "refresh", "fleet", "doctor"}
+NEEDS_CONFIG = {"find", "tool", "refresh", "fleet", "doctor", "floor"}
 ALL_HITS = 1_000_000
 
 
@@ -139,12 +144,6 @@ def _listing_tokens(rows: Any, text_key: str) -> int:
     return chars // 4
 
 
-def _repo_root_of(path: Path) -> Path:
-    """Nearest git root above a file, else its own directory."""
-    parents = path.resolve().parents
-    return next((d for d in parents if (d / ".git").exists()), parents[0])
-
-
 def _show_location(e: dict) -> None:
     print(f"[{e.get('host', 'local')}:{e.get('kind', 'loc')}] {e.get('name')} -> {e.get('path')}")
     if e.get("desc"):
@@ -159,6 +158,171 @@ def _show_tool(t: dict) -> None:
         print(f"    {t['description']}")
 
 
+def _args_find(p: argparse.ArgumentParser) -> None:
+    p.add_argument("terms", nargs="*", help="Search keywords")
+    p.add_argument("--kind", choices=["project", "model", "tool", "asset", "site", "backup", "location"])
+    p.add_argument("--host", help="Filter by host name")
+    p.add_argument("-n", "--limit", type=int, default=12)
+    p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_tool(p: argparse.ArgumentParser) -> None:
+    p.add_argument("terms", nargs="*", help="Search keywords")
+    p.add_argument("--server", help="Filter by source/server (e.g. cli or mcp server name)")
+    p.add_argument("--danger", help="Filter by danger flag (runs-on-h, paid-api, live-write, desktop-control)")
+    p.add_argument("-n", "--limit", type=int, default=10)
+    p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_ctx(p: argparse.ArgumentParser) -> None:
+    p.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Repo or directory path (default: .)")
+    p.add_argument("--max-chars", type=int, default=None, help="Max output chars (default: 2400)")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_map(p: argparse.ArgumentParser) -> None:
+    p.add_argument("path", nargs="?", type=Path, default=Path("."), help="Repo, script directory, or one .py/.sh file (default: .)")
+    p.add_argument("--name", help="Custom map name (default: directory name)")
+    p.add_argument("--print", dest="print_map", action="store_true", help="Print the compact codemap to stdout")
+    p.add_argument("--max-chars", type=int, default=8000, help="Truncate printed map at N chars")
+    p.add_argument("--install-hooks", action="store_true", help="Install git post-commit/post-merge auto-refresh hooks")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_grep(p: argparse.ArgumentParser) -> None:
+    p.add_argument("pattern", help="Regex (or literal text with -F)")
+    p.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file (default: .)")
+    p.add_argument("-i", "--ignore-case", action="store_true")
+    p.add_argument("-F", "--fixed", action="store_true", help="Treat the pattern as literal text")
+    p.add_argument("-g", "--glob", action="append", default=[], help="Only files matching this glob (repeatable), e.g. -g '*.py'")
+    p.add_argument("-n", "--limit", type=int, default=40, help="Max lines shown in total (default: 40)")
+    p.add_argument("--per-file", type=int, default=6, help="Max lines shown per file (default: 6)")
+    p.add_argument("--no-symbols", action="store_true", help="Skip the enclosing function/class tag")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_slice(p: argparse.ArgumentParser) -> None:
+    p.add_argument("file", type=Path, help="Source file (.py, .sh, .js, .ts)")
+    p.add_argument("symbols", nargs="*", metavar="symbol", help="Function, class, Class.method, or line range like 120-180 (several allowed)")
+    p.add_argument("--callers", action="store_true", help="After the slice, list who uses each symbol in the repo")
+    p.add_argument("--list", dest="list_only", action="store_true", help="List all symbols in the file")
+    p.add_argument("--no-imports", action="store_true", help="Omit top-level imports header")
+    p.add_argument("--raw", action="store_true", help="Omit line numbers")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_diff(p: argparse.ArgumentParser) -> None:
+    p.add_argument("base", nargs="?", help="Optional base revision/range (e.g. HEAD~1 or main)")
+    p.add_argument("--staged", action="store_true", help="Diff staged changes (--cached)")
+    p.add_argument("--max-tokens", type=int, default=None, help="Max output tokens (default: 1200)")
+    p.add_argument("--repo", type=Path, default=Path("."), help="Repository path (default: .)")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_json(p: argparse.ArgumentParser) -> None:
+    p.add_argument("file", nargs="?", default="-", help="JSON file path or '-' for stdin (default: stdin)")
+    p.add_argument("--rows", type=int, default=None, help="Sample rows to render (default: 3)")
+    p.add_argument("--max-cols", type=int, default=None, help="Max table columns (default: 8)")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_log(p: argparse.ArgumentParser) -> None:
+    p.add_argument("file", nargs="?", default="-", help="Log file path or '-' for stdin (default: stdin)")
+    p.add_argument("-c", "--context", type=int, default=12, help="Lines of context around each error hit")
+    p.add_argument("-m", "--max-lines", type=int, default=80, help="Max output lines")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_ports(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--top", type=int, default=None, help="Top N processes to show (default: 6)")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_media(p: argparse.ArgumentParser) -> None:
+    p.add_argument("file", type=Path, help="Media file path")
+    p.add_argument("--sheet", type=Path, default=None, help="Output path for 4x4 contact sheet (.jpg)")
+    p.add_argument("--crop", type=Path, default=None, help="Output path for 1:1 640x360 center crop (.png)")
+    p.add_argument("--at", type=float, default=None, help="Timestamp in seconds for --crop (default: 35%% duration)")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_guard(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--lock", default="gpu_compute", help="Lock name (default: gpu_compute)")
+    p.add_argument("--lock-dir", type=Path, default=None, help="Directory for lock file (default: $XDG_RUNTIME_DIR/bag-locks or cache/locks)")
+    p.add_argument("--nice", type=int, default=15, help="CPU nice priority (default: 15)")
+    p.add_argument("--no-nice", action="store_true", help="Do not wrap with nice")
+    p.add_argument("--no-ionice", action="store_true", help="Do not wrap with ionice -c 3")
+    p.add_argument("--min-free-mb", type=int, default=0, help="Wait until at least N MB RAM is free")
+    p.add_argument("--min-vram-mb", type=int, default=0, help="Require and wait for at least N MB free discrete GPU VRAM")
+    p.add_argument("--timeout", type=float, default=None, help="Max seconds to wait for lock/RAM/VRAM")
+    p.add_argument("--stall-timeout", type=float, default=None, help="Kill job if CPU/IO/output stops making progress for N seconds")
+    p.add_argument("--max-runtime", type=float, default=None, help="Hard wall-clock runtime limit in seconds")
+    p.add_argument("--watch-path", type=Path, default=None, help="Output file or directory to watch for progress")
+    p.add_argument("--require-probe", type=Path, default=None, help="Require passing GPU probe JSON file before starting")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+
+
+def _args_fleet(p: argparse.ArgumentParser) -> None:
+    fsub = p.add_subparsers(dest="fleet_cmd", required=True)
+    pf_st = fsub.add_parser("status", help="Load, RAM, swap, disks, link speed, heat, and failed units of every host")
+    pf_st.add_argument("--timeout", type=float, default=8, help="Seconds until a silent host is given up (default: 8)")
+    pf_st.add_argument("--json", action="store_true")
+    pf_pk = fsub.add_parser("pick", help="Pick the least-loaded awake host for heavy work")
+    pf_pk.add_argument("--min-free-mb", type=int, default=1024)
+    pf_pk.add_argument("--json", action="store_true")
+    pf_df = fsub.add_parser("diff", help="Compare one file or folder on every host with the copy here")
+    pf_df.add_argument("path", help="File or folder; a path in your home folder is looked up in the home folder there")
+    pf_df.add_argument("--host", action="append", help="Limit to specific host(s)")
+    pf_df.add_argument("--timeout", type=float, default=30, help="Seconds until a host is given up (default: 30)")
+    pf_df.add_argument("--json", action="store_true")
+    pf_sy = fsub.add_parser("sync", help="Safe rsync to awake fleet hosts (dry-run by default)")
+    pf_sy.add_argument("src", type=Path, help="Local file or directory to sync")
+    pf_sy.add_argument("dest", help="Remote destination path on each host")
+    pf_sy.add_argument("--host", action="append", help="Limit to specific host(s)")
+    pf_sy.add_argument("--apply", action="store_true", help="Actually transfer files (default is dry-run)")
+    pf_sy.add_argument("--json", action="store_true")
+
+
+def _args_scrub(p: argparse.ArgumentParser) -> None:
+    p.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file to scan (default: .)")
+    p.add_argument("--blocklist", type=Path, default=None, help="Optional file of private terms to forbid")
+    p.add_argument("--staged", action="store_true", help="Scan only git-staged files (for pre-commit hooks)")
+    p.add_argument("--strict", action="store_true", help="Also fail when a file could not be scanned (--staged always does)")
+    p.add_argument("--clean-junk", action="store_true", help="List (or with --apply, remove) __pycache__/*.bak/*.swp")
+    p.add_argument("--apply", action="store_true", help="Apply reversible junk cleanup (never deletes secrets)")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_hooks(p: argparse.ArgumentParser) -> None:
+    hsub = p.add_subparsers(dest="hooks_cmd", required=True)
+    ph_in = hsub.add_parser("install", help="Install pre-commit scrub + post-commit/post-merge map hooks")
+    ph_in.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Git repository path (default: .)")
+    ph_in.add_argument("--json", action="store_true")
+
+    hsub.add_parser("agent", help="Print how to wire the hint hook into an AI agent (changes nothing)")
+
+
+def _args_doctor(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-fleet", action="store_true", help="Skip SSH fleet probe")
+    p.add_argument("--json", action="store_true")
+
+
+def _args_refresh(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--json", action="store_true")
+
+
+def _args_bench(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--projects", type=int, default=80)
+    p.add_argument("--tools", type=int, default=120)
+    p.add_argument("--json", action="store_true")
+
+
+def _args_init(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--force", action="store_true")
+
+
 def _build_parser(argv: list[str]) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="bag",
@@ -170,154 +334,16 @@ def _build_parser(argv: list[str]) -> argparse.ArgumentParser:
     ap.add_argument("--config", type=Path, default=None, help="Path to config.json")
     # dest is not "cmd": `bag run` has its own argument of that name.
     sub = ap.add_subparsers(dest="bag_command", metavar="<command>", required=True)
-    # No help= here: the grouped epilog already lists every command once.
-    parsers = {
-        name: sub.add_parser(name, description=text) for group in COMMANDS.values() for name, text in group.items()
-    }
-    for name in PLUGINS:
-        if name in argv:  # only then can it be the chosen command
-            _plugin(name).cli_args(parsers[name])
-
-    p_find = parsers["find"]
-    p_find.add_argument("terms", nargs="*", help="Search keywords")
-    p_find.add_argument("--kind", choices=["project", "model", "tool", "asset", "site", "backup", "location"])
-    p_find.add_argument("--host", help="Filter by host name")
-    p_find.add_argument("-n", "--limit", type=int, default=12)
-    p_find.add_argument("--rebuild", action="store_true")
-    p_find.add_argument("--json", action="store_true")
-
-    p_tool = parsers["tool"]
-    p_tool.add_argument("terms", nargs="*", help="Search keywords")
-    p_tool.add_argument("--server", help="Filter by source/server (e.g. cli or mcp server name)")
-    p_tool.add_argument("--danger", help="Filter by danger flag (runs-on-h, paid-api, live-write, desktop-control)")
-    p_tool.add_argument("-n", "--limit", type=int, default=10)
-    p_tool.add_argument("--rebuild", action="store_true")
-    p_tool.add_argument("--json", action="store_true")
-
-    p_ctx = parsers["ctx"]
-    p_ctx.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Repo or directory path (default: .)")
-    p_ctx.add_argument("--max-chars", type=int, default=None, help="Max output chars (default: 2400)")
-    p_ctx.add_argument("--json", action="store_true")
-
-    p_map = parsers["map"]
-    p_map.add_argument("path", nargs="?", type=Path, default=Path("."), help="Repo, script directory, or one .py/.sh file (default: .)")
-    p_map.add_argument("--name", help="Custom map name (default: directory name)")
-    p_map.add_argument("--print", dest="print_map", action="store_true", help="Print the compact codemap to stdout")
-    p_map.add_argument("--max-chars", type=int, default=8000, help="Truncate printed map at N chars")
-    p_map.add_argument("--install-hooks", action="store_true", help="Install git post-commit/post-merge auto-refresh hooks")
-    p_map.add_argument("--json", action="store_true")
-
-    p_grep = parsers["grep"]
-    p_grep.add_argument("pattern", help="Regex (or literal text with -F)")
-    p_grep.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file (default: .)")
-    p_grep.add_argument("-i", "--ignore-case", action="store_true")
-    p_grep.add_argument("-F", "--fixed", action="store_true", help="Treat the pattern as literal text")
-    p_grep.add_argument("-g", "--glob", action="append", default=[], help="Only files matching this glob (repeatable), e.g. -g '*.py'")
-    p_grep.add_argument("-n", "--limit", type=int, default=40, help="Max lines shown in total (default: 40)")
-    p_grep.add_argument("--per-file", type=int, default=6, help="Max lines shown per file (default: 6)")
-    p_grep.add_argument("--no-symbols", action="store_true", help="Skip the enclosing function/class tag")
-    p_grep.add_argument("--json", action="store_true")
-
-    p_slice = parsers["slice"]
-    p_slice.add_argument("file", type=Path, help="Source file (.py, .sh, .js, .ts)")
-    p_slice.add_argument("symbols", nargs="*", metavar="symbol", help="Function, class, Class.method, or line range like 120-180 (several allowed)")
-    p_slice.add_argument("--callers", action="store_true", help="After the slice, list who uses each symbol in the repo")
-    p_slice.add_argument("--list", dest="list_only", action="store_true", help="List all symbols in the file")
-    p_slice.add_argument("--no-imports", action="store_true", help="Omit top-level imports header")
-    p_slice.add_argument("--raw", action="store_true", help="Omit line numbers")
-    p_slice.add_argument("--json", action="store_true")
-
-    p_diff = parsers["diff"]
-    p_diff.add_argument("base", nargs="?", help="Optional base revision/range (e.g. HEAD~1 or main)")
-    p_diff.add_argument("--staged", action="store_true", help="Diff staged changes (--cached)")
-    p_diff.add_argument("--max-tokens", type=int, default=None, help="Max output tokens (default: 1200)")
-    p_diff.add_argument("--repo", type=Path, default=Path("."), help="Repository path (default: .)")
-    p_diff.add_argument("--json", action="store_true")
-
-    p_json = parsers["json"]
-    p_json.add_argument("file", nargs="?", default="-", help="JSON file path or '-' for stdin (default: stdin)")
-    p_json.add_argument("--rows", type=int, default=None, help="Sample rows to render (default: 3)")
-    p_json.add_argument("--max-cols", type=int, default=None, help="Max table columns (default: 8)")
-    p_json.add_argument("--json", action="store_true")
-
-    p_log = parsers["log"]
-    p_log.add_argument("file", nargs="?", default="-", help="Log file path or '-' for stdin (default: stdin)")
-    p_log.add_argument("-c", "--context", type=int, default=12, help="Lines of context around each error hit")
-    p_log.add_argument("-m", "--max-lines", type=int, default=80, help="Max output lines")
-    p_log.add_argument("--json", action="store_true")
-
-    p_ports = parsers["ports"]
-    p_ports.add_argument("--top", type=int, default=None, help="Top N processes to show (default: 6)")
-    p_ports.add_argument("--json", action="store_true")
-
-    p_media = parsers["media"]
-    p_media.add_argument("file", type=Path, help="Media file path")
-    p_media.add_argument("--sheet", type=Path, default=None, help="Output path for 4x4 contact sheet (.jpg)")
-    p_media.add_argument("--crop", type=Path, default=None, help="Output path for 1:1 640x360 center crop (.png)")
-    p_media.add_argument("--at", type=float, default=None, help="Timestamp in seconds for --crop (default: 35%% duration)")
-    p_media.add_argument("--json", action="store_true")
-
-    p_guard = parsers["guard"]
-    p_guard.add_argument("--lock", default="gpu_compute", help="Lock name (default: gpu_compute)")
-    p_guard.add_argument("--lock-dir", type=Path, default=None, help="Directory for lock file (default: $XDG_RUNTIME_DIR/bag-locks or cache/locks)")
-    p_guard.add_argument("--nice", type=int, default=15, help="CPU nice priority (default: 15)")
-    p_guard.add_argument("--no-nice", action="store_true", help="Do not wrap with nice")
-    p_guard.add_argument("--no-ionice", action="store_true", help="Do not wrap with ionice -c 3")
-    p_guard.add_argument("--min-free-mb", type=int, default=0, help="Wait until at least N MB RAM is free")
-    p_guard.add_argument("--min-vram-mb", type=int, default=0, help="Require and wait for at least N MB free discrete GPU VRAM")
-    p_guard.add_argument("--timeout", type=float, default=None, help="Max seconds to wait for lock/RAM/VRAM")
-    p_guard.add_argument("--stall-timeout", type=float, default=None, help="Kill job if CPU/IO/output stops making progress for N seconds")
-    p_guard.add_argument("--max-runtime", type=float, default=None, help="Hard wall-clock runtime limit in seconds")
-    p_guard.add_argument("--watch-path", type=Path, default=None, help="Output file or directory to watch for progress")
-    p_guard.add_argument("--require-probe", type=Path, default=None, help="Require passing GPU probe JSON file before starting")
-    p_guard.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
-
-    p_fleet = parsers["fleet"]
-    fsub = p_fleet.add_subparsers(dest="fleet_cmd", required=True)
-    pf_st = fsub.add_parser("status", help="Show load, RAM, disk, and GPU across awake hosts")
-    pf_st.add_argument("--json", action="store_true")
-    pf_pk = fsub.add_parser("pick", help="Pick the least-loaded awake host for heavy work")
-    pf_pk.add_argument("--min-free-mb", type=int, default=1024)
-    pf_pk.add_argument("--json", action="store_true")
-    pf_sy = fsub.add_parser("sync", help="Safe rsync to awake fleet hosts (dry-run by default)")
-    pf_sy.add_argument("src", type=Path, help="Local file or directory to sync")
-    pf_sy.add_argument("dest", help="Remote destination path on each host")
-    pf_sy.add_argument("--host", action="append", help="Limit to specific host(s)")
-    pf_sy.add_argument("--apply", action="store_true", help="Actually transfer files (default is dry-run)")
-    pf_sy.add_argument("--json", action="store_true")
-
-    p_scrub = parsers["scrub"]
-    p_scrub.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file to scan (default: .)")
-    p_scrub.add_argument("--blocklist", type=Path, default=None, help="Optional file of private terms to forbid")
-    p_scrub.add_argument("--staged", action="store_true", help="Scan only git-staged files (for pre-commit hooks)")
-    p_scrub.add_argument("--strict", action="store_true", help="Also fail when a file could not be scanned (--staged always does)")
-    p_scrub.add_argument("--clean-junk", action="store_true", help="List (or with --apply, remove) __pycache__/*.bak/*.swp")
-    p_scrub.add_argument("--apply", action="store_true", help="Apply reversible junk cleanup (never deletes secrets)")
-    p_scrub.add_argument("--json", action="store_true")
-
-    p_hooks = parsers["hooks"]
-    hsub = p_hooks.add_subparsers(dest="hooks_cmd", required=True)
-    ph_in = hsub.add_parser("install", help="Install pre-commit scrub + post-commit/post-merge map hooks")
-    ph_in.add_argument("repo", nargs="?", type=Path, default=Path("."), help="Git repository path (default: .)")
-    ph_in.add_argument("--json", action="store_true")
-
-    hsub.add_parser("agent", help="Print how to wire the hint hook into an AI agent (changes nothing)")
-
-    p_doc = parsers["doctor"]
-    p_doc.add_argument("--no-fleet", action="store_true", help="Skip SSH fleet probe")
-    p_doc.add_argument("--json", action="store_true")
-
-    p_ref = parsers["refresh"]
-    p_ref.add_argument("--json", action="store_true")
-
-    p_bench = parsers["bench"]
-    p_bench.add_argument("--projects", type=int, default=80)
-    p_bench.add_argument("--tools", type=int, default=120)
-    p_bench.add_argument("--json", action="store_true")
-
-    p_init = parsers["init"]
-    p_init.add_argument("--force", action="store_true")
-
+    commands = {name: text for group in COMMANDS.values() for name, text in group.items()}
+    if argv and argv[0] in commands:  # building the other parsers would double the start-up time
+        commands = {argv[0]: commands[argv[0]]}
+    for name, text in commands.items():
+        # No help= here: the grouped epilog already lists every command once.
+        p = sub.add_parser(name, description=text)
+        if name not in argv:  # then it cannot be the chosen command
+            continue
+        add_args = _plugin(name).cli_args if name in PLUGINS else globals()[f"_args_{name}"]
+        add_args(p)
     return ap
 
 
@@ -512,8 +538,10 @@ def _cmd_slice(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     callers: list[dict] = []
     if args.callers and names:
         from .refs import find_refs
+        from .safety import git_root
 
-        root = _repo_root_of(args.file)
+        folder = args.file.resolve().parent
+        root = git_root(folder) or folder
         callers = [find_refs(name, root) for name in names]
 
     if args.json:
@@ -648,22 +676,27 @@ def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     from .fleet_ops import EX_TEMPFAIL, pick_best_host, probe_fleet, sync_to_fleet, timing_blocked
 
     if args.fleet_cmd == "status":
-        rows = probe_fleet(cfg)
+        from .fleet_view import render_status
+
+        rows = probe_fleet(cfg, health=True, limit_sec=args.timeout)
         if args.json:
             _print_json(rows)
         else:
-            for r in rows:
-                if not r.get("online"):
-                    print(f"[OFFLINE] {r['host']} (skipped)")
-                    continue
-                gpu = f" | GPU: {r['gpu']}" if r.get("gpu") else ""
-                data = f" | /data {r['data_disk_pct']}%" if r.get("data_disk_pct") is not None else ""
-                timing = f" | TIMING: {r['timing']}" if r.get("timing") else ""
-                print(
-                    f"[ONLINE ] {r['host']}: load {r['load1']}/{r['cpus']}c "
-                    f"| free RAM {r['mem_avail_mb']} MB | / {r['root_disk_pct']}%{data}{gpu}{timing}"
-                )
+            print(render_status(rows), end="")
         return 0
+    if args.fleet_cmd == "diff":
+        from .fleet_view import diff_fleet, render_diff
+
+        try:
+            res = diff_fleet(args.path, cfg, hosts=args.host, limit_sec=args.timeout)
+        except ValueError as exc:
+            print(f"bag fleet diff: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            _print_json(res)
+        else:
+            print(render_diff(res), end="")
+        return 0 if res["same"] else 1
     if args.fleet_cmd == "pick":
         rows = probe_fleet(cfg)
         best = pick_best_host(rows, min_free_mb=args.min_free_mb)
@@ -856,6 +889,9 @@ def main(argv: list[str] | None = None) -> int:
     start = time.perf_counter()
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = _build_parser(argv)
+    if not argv:
+        ap.print_help()
+        return 0
     args, extra = ap.parse_known_args(argv)
     command = args.bag_command
     if command == "slice" and not any(e.startswith("-") for e in extra):
@@ -889,7 +925,8 @@ def _dispatch(command: str, args: argparse.Namespace) -> int:
             return 2
 
     if command in PLUGINS:
-        return _plugin(command).cli_run(args)
+        run = _plugin(command).cli_run
+        return run(args, cfg) if command in NEEDS_CONFIG else run(args)
     return globals()[f"_cmd_{command}"](args, cfg)
 
 

@@ -22,6 +22,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `bag refs` finds definitions such as `pub const unsafe fn`, `macro_rules!`, `type`, `const`, C functions, `#define`, `cglobal`, and labels.
 - TypeScript class methods, interfaces, types, and enums are found, and so are bash functions with a `( ... )` body.
 - C and C++ functions inside regions a parser gives up on because of macros are found.
+- `bag run --test` builds a CMake repo before `ctest` (and configures it first when it has no build folder yet), and stops with the exit code of the step that fails. `ctest` alone passed on old binaries.
+- `bag err` drops a `test x ... FAILED` line only when it shows the panic of `x`, so tests that return `Err` or fail to panic stay visible.
+- Shell functions with `coproc`, or with `{ ...; } 2>/dev/null` in a loop, are no longer cut short.
+- Rust raw strings such as `r"\\", r"\"` no longer hide the items below them from the scanner.
+- C and C++: a macro before the return type no longer gives invented names (`std.stringto_string`, `VG_REGPARM`, `STACK_OF`), and a function no longer starts inside the one above it.
+- The codemap records the installed tree-sitter packages and reads affected files again when they change.
+- Unclosed C structs and namespaces no longer keep the scanner busy forever, and unbalanced brackets in Rust, C, C++, JS, or assembly are read much faster.
+- No symbol ends before it starts.
 - `pip install .` works: setuptools refused the checkout because it has several top-level folders.
 
 ## [2.4.0] - 2026-12-24

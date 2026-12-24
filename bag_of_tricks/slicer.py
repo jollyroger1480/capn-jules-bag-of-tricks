@@ -111,30 +111,54 @@ def source_symbols(src: str, lang: str) -> list[dict[str, Any]]:
     else:
         out, complete = parsed
         if not complete:
-            out = _merge(out, scan_symbols(src, lang), nested=lang in ("shell", "js", "ts", "tsx"))
+            out = _merge(out, scan_symbols(src, lang), src.split("\n"), lang)
     for sym in out:
         sym.pop("broken", None)
     return sorted(out, key=lambda s: (s["start"], -s["end"]))
 
 
-def _merge(parsed: list[dict[str, Any]], scanned: list[dict[str, Any]], *, nested: bool) -> list[dict[str, Any]]:
+def _merge(
+    parsed: list[dict[str, Any]], scanned: list[dict[str, Any]], lines: list[str], lang: str
+) -> list[dict[str, Any]]:
     """The parser's symbols plus those it missed around the code it could not parse.
 
-    Where the parser had an error inside a symbol, the paired brackets know its end better.
+    Either one can lose its place. Where their ends differ, the one on a `}` indented like the
+    definition is right; when that does not decide, the brackets win if the parser had an error inside.
     """
+    functions = ("func", "method", "fn")
+    nested = lang in ("shell", "js", "ts", "tsx")  # functions inside functions are listed
+
+    def closes(sym: dict[str, Any]) -> bool:
+        if sym["kind"] in ("type", "const", "static", "var"):  # these end with a `;`, wherever it stands
+            return False
+        first, last = lines[sym["start"] - 1], lines[sym["end"] - 1]
+        if sym["start"] == sym["end"]:
+            return last.rstrip().endswith(("}", ";"))
+        return last.startswith(first[:len(first) - len(first.lstrip())] + "}")
+
     def key(sym: dict[str, Any]) -> tuple[str, int]:
         return sym["name"].rsplit(".", 1)[-1], sym["start" if sym["kind"] == "impl" else "line"]
 
     found = {key(s): s for s in scanned}
     out: list[dict[str, Any]] = []
     # A definition reported inside a function body is a misread statement.
-    bodies = [] if nested else sorted((s["start"], s["end"]) for s in scanned if s["kind"] in ("func", "method", "fn"))
+    bodies = [] if nested else sorted((s["start"], s["end"]) for s in scanned if s["kind"] in functions)
     starts = [start for start, _ in bodies]
+    taken = {s[at] for s in scanned if s["kind"] in functions for at in ("line", "end")}
     for sym in parsed:
         other = found.pop(key(sym), None)
         if other:
-            if sym["broken"] or len(other["name"]) > len(sym["name"]):
-                sym = {**sym, "name": max(other["name"], sym["name"], key=len), "end": other["end"]}
+            by_scan = closes(other) if closes(other) != closes(sym) else sym["broken"]
+            named = max(*((other, sym) if sym["broken"] else (sym, other)), key=lambda s: len(s["name"]))
+            sym = {**sym, "name": named["name"], "kind": named["kind"], "end": (other if by_scan else sym)["end"]}
+            if sym["broken"] and not nested:  # the parser can start at the function above, or miss Rust attributes
+                sym["start"] = other["start"] if lang == "rust" else max(sym["start"], other["start"])
+            if sym["end"] < sym["start"]:
+                sym.update(start=other["start"], end=other["end"])
+        elif not nested and sym["broken"] and sym["kind"] in (*functions, "decl") and taken & {sym["line"], sym["end"]}:
+            continue  # a macro or a type taken for the name of the function that is there
+        elif not nested and sym["broken"] and sym["kind"] == "var" and bisect_left(starts, sym["end"]) > bisect_left(starts, sym["start"]):
+            continue  # a variable that holds whole functions
         elif sym["kind"] != "macro":
             at = bisect_left(starts, sym["start"]) - 1
             if at >= 0 and sym["start"] <= bodies[at][1]:

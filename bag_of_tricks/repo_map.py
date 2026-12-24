@@ -254,6 +254,8 @@ def build_repo_map(
     name: str | None = None,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
+    from .syms_tree import parser_version
+
     root = repo_dir.resolve()
     if root.is_file():
         return _map_single_file(root)
@@ -265,10 +267,13 @@ def build_repo_map(
     map_file = out_dir / f"{repo_name}.map"
 
     prev_files: dict[str, dict[str, Any]] = {}
+    parser = parser_version()  # with another parser, or without one, the same source can give other symbols
+    same_parser = False
     if cache_file.is_file():
         try:
             prev = json.loads(cache_file.read_text(encoding="utf-8"))
             prev_files = prev.get("files", {}) if prev.get("format") == CACHE_FORMAT else {}
+            same_parser = prev.get("parser") == parser
             if not isinstance(prev_files, dict):
                 prev_files = {}
         except (OSError, ValueError, AttributeError):
@@ -292,7 +297,7 @@ def build_repo_map(
                 continue
             sig = [st.st_mtime_ns, st.st_size]
             old = prev_files.get(rel)
-            if old and old.get("sig") == sig:
+            if old and old.get("sig") == sig and (same_parser or summarize is _summarize_python):
                 cur_files[rel] = old
                 cached += 1
                 continue
@@ -317,7 +322,7 @@ def build_repo_map(
     # Nothing re-parsed and nothing added or removed: the files on disk are already right.
     unchanged = parsed == 0 and cur_files.keys() == prev_files.keys() and map_file.is_file()
     if not unchanged:
-        write_private(cache_file, json.dumps({"format": CACHE_FORMAT, "updated_at": int(time.time()), "root": str(root), "files": cur_files},
+        write_private(cache_file, json.dumps({"format": CACHE_FORMAT, "parser": parser, "updated_at": int(time.time()), "root": str(root), "files": cur_files},
                                              separators=(",", ":")) + "\n")
         write_private(map_file, map_text)
 

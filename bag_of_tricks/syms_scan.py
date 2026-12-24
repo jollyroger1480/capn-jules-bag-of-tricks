@@ -41,12 +41,12 @@ STRINGS = {
     "/": re.compile(r"/(?![*/])(?:[^\\/\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/"),
 }
 RUST_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
-RUST_RAW_RE = re.compile(r'r(#*)"')
+RUST_RAW_RE = re.compile(r'r(#*)"\Z')  # the one that ends where the search does
 RUST_CHAR_RE = re.compile(r"'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.))'")
 RUST_LIFETIME_RE = re.compile(r"'\w+")
 CPP_RAW_RE = re.compile(r'R"([^()\\\s]{0,16})\(')
 RUST_ITEM_RE = re.compile(
-    r"(?:\bpub\b(?:\s*\([^)]*\))?\s*)?\b(?:(?:default|const|async|unsafe|safe|auto|extern(?:\s*\"\s*\")?|impl\s*\([^)]*\)(?=\s*(?:unsafe\b|const\b|auto\b|trait\b)))\s+)*"
+    r"(?:\bpub\b(?:\s*\([^)]{0,200}\))?\s*)?\b(?:(?:default|const|async|unsafe|safe|auto|extern(?:\s*\"\s*\")?|impl\s*\([^)]{0,200}\)(?=\s*(?:unsafe\b|const\b|auto\b|trait\b)))\s+){0,8}"
     r"(?:(?P<kind>fn|struct|enum|union|trait|mod|type|const|static)\s+(?:mut\s+)?(?P<name>(?:r#)?[^\W\d]\w*)"
     r"|(?P<macro>macro_rules)\s*!\s*(?P<mname>[^\W\d]\w*)|(?P<impl>impl)\b|(?P<foreign>extern\s*\"\s*\"\s*(?=\{)))"
 )
@@ -97,6 +97,7 @@ class _Scan:
         if lang in ("c", "cpp"):
             self.mask = DIRECTIVE_RE.sub(self._directive, self.mask)
         self.pairs = self._pair()
+        self.ends: dict[tuple[int, ...], Any] = {}  # answers of _rust_end and _js_end, by the bracket they were at
         self.closers: dict[int, list[int]] = {}  # indentation -> offsets of lines that start with `}`
         for m in re.finditer(r"^([ \t]*)\}", self.mask, re.M):
             self.closers.setdefault(len(m[1]), []).append(m.end() - 1)
@@ -129,7 +130,7 @@ class _Scan:
                 found = RUST_CHAR_RE.match(src, at) or RUST_LIFETIME_RE.match(src, at)
                 end = found.end() if found else None
             elif rust:
-                raw = next((r for r in [RUST_RAW_RE.search(src, max(0, at - 20), at + 1)] if r and r.end() == at + 1), None)
+                raw = RUST_RAW_RE.search(src, max(0, at - 20), at + 1)
                 if raw:
                     stop = src.find('"' + raw[1], at + 1)
                     end = len(src) if stop < 0 else stop + 1 + len(raw[1])
@@ -297,14 +298,22 @@ def _scan_rust(scan: _Scan) -> list[dict[str, Any]]:
 def _rust_end(scan: _Scan, pos: int, stop: int, *, braces: bool) -> tuple[int | None, int | None]:
     """(last offset of the item, offset of its `{` body or None)."""
     rx = re.compile(r"[({\[;]")
-    while m := rx.search(scan.mask, pos, stop):
+    seen: list[tuple[int, ...]] = []  # in unbalanced code every item reads on to the same place: walk there once
+    found: tuple[int, str] | None = None
+    while m := rx.search(scan.mask, pos):
         at = m.start()
-        if m[0] == ";":
-            return at, None
-        if m[0] == "{" and braces:
-            return scan.close(at), at
+        if (at, braces) in scan.ends:
+            found = scan.ends[at, braces]
+            break
+        seen.append((at, braces))
+        if m[0] == ";" or (m[0] == "{" and braces):
+            found = at, m[0]
+            break
         pos = scan.pairs.get(at, at) + 1
-    return None, None
+    scan.ends.update(dict.fromkeys(seen, found))
+    if found is None or found[0] >= stop:
+        return None, None
+    return (found[0], None) if found[1] == ";" else (scan.close(found[0]), found[0])
 
 
 def _rust_impl_target(head: str) -> str:
@@ -351,12 +360,12 @@ def _scan_c(scan: _Scan) -> list[dict[str, Any]]:
                 after = pos if close is None else close + 1
                 if re.search(r"\bnamespace\b[\w\s:]*$|\bextern\s*\"\s*\"\s*$", text):
                     todo.append((pos, stop if close is None else close, owner))
-                    head = pos = after
+                    head = pos = stop if close is None else after  # without its `}` it holds all the rest
                     continue
                 found = _c_type(text, head) if "(" not in _no_attributes(text) else None
                 if found:
                     kind, name, name_at, start = found
-                    semi = mask.find(";", after, stop)
+                    semi = -1 if close is None else mask.find(";", after, stop)
                     tail = mask[after:semi] if semi >= 0 else ""
                     typedef = re.search(r"\btypedef\b", text)
                     alias = re.match(r"[\s\w*]*?([A-Za-z_]\w*)\s*(?:,[\s\w*,]*)?$", _no_attributes(tail)) if typedef else None
@@ -368,10 +377,12 @@ def _scan_c(scan: _Scan) -> list[dict[str, Any]]:
                     if kind != "enum":
                         inner = name or (alias[1] if alias else "")
                         todo.append((pos, stop if close is None else close, f"{owner}{inner}." if inner else owner))
+                        after = stop if close is None else after
                     head = pos = after if end is None or end == close else end + 1
                     continue
                 if re.search(r"=\s*$|\breturn\s*$", text) or "=" in re.sub(r"\([^()]*\)|operator\s*\S+|[<>=!]=", "", text):
                     pos = after  # an initialiser: the statement goes on to its `;`
+                    head = pos if close is None else head
                     continue
                 function = _c_function(text, owner)
                 if function and re.match(r"\s*[,{]", mask[after:after + 200]) and re.search(r"\)\s*:[^:]", text):
@@ -456,9 +467,13 @@ def _c_function(text: str, owner: str) -> tuple[str, int, int] | None:
             name, right = name + "()", following[1]
             following = groups[i + 2] if i + 2 < len(groups) else None
         tail = text[right + 1:]
-        if following and re.match(r"\s*(?!const\b|noexcept\b|override\b|final\b|throw\b|requires\b|volatile\b|try\b)[A-Za-z_]", tail):
-            # MACRO(x) type name(args): a macro on its own line is not part of the function
-            if "\n" in tail[:len(tail) - len(tail.lstrip())]:
+        if following and re.match(r"[\s*&]*(?!const\b|noexcept\b|override\b|final\b|throw\b|requires\b|volatile\b|try\b)[A-Za-z_]", tail):
+            # MACRO(x) type name(args): a macro on its own line is not part of the function; `static MACRO(x)` is
+            head = re.sub(r"^\s*template\s*<\s*>\s*", "", text[start:name_at])
+            attribute = re.fullmatch(r"[^\n()]*\w[^\n()]*", head) and (
+                re.fullmatch(r"\s*(?!void\b)\w*\s*", text[left + 1:right]) or re.search(r"\w[\s*&]+\w", text[right + 1:following[0]]))
+            breaks = tail[:len(tail) - len(tail.lstrip())].count("\n")  # two or more: a blanked `#else` is between two headers
+            if breaks and (breaks > 1 or not attribute) and name != "decltype":
                 start = right + 1 + len(tail) - len(tail.lstrip())
             continue
         if following and re.fullmatch(r"\s*", text[right + 1:following[0]]) and not name.startswith("operator"):
@@ -522,10 +537,21 @@ def _c_statement(scan: _Scan, head: int, end: int, owner: str) -> list[dict[str,
 
 def _js_end(scan: _Scan, pos: int, *, is_const: bool) -> tuple[int | None, bool, int | None]:
     """(last offset of the function/class/value whose text starts at `pos`, is it a function, its `{`)."""
+    seen: list[tuple[int, ...]] = []  # as in _rust_end
+    found = _js_walk(scan, pos, is_const, seen)
+    scan.ends.update(dict.fromkeys(seen, found))
+    return found
+
+
+def _js_walk(scan: _Scan, pos: int, is_const: bool, seen: list[tuple[int, ...]]) -> tuple[int | None, bool, int | None]:
     mask = scan.mask
     arrow = False
     for m in iter(lambda: re.compile(r"[({\[;})\]\n]|=>").search(mask, pos), None):
         at, ch = m.start(), m[0]
+        state = (at, is_const, arrow)
+        if state in scan.ends:
+            return scan.ends[state]
+        seen.append(state)
         pos = m.end()
         before = mask[max(0, at - 200):at].rstrip()
         if ch == "=>":
@@ -611,6 +637,7 @@ def _scan_asm(src: str) -> list[dict[str, Any]]:
     open_run: dict[str, Any] | None = None  # cglobal or label: runs up to the next definition
     blocks: list[dict[str, Any]] = []  # macros and functions with an end marker
     number, last = 1, 0
+    has_endconst = re.search(r"^[ \t]*endconst\b", text, re.M) is not None
 
     def finish(end: int) -> None:
         nonlocal open_run
@@ -642,7 +669,7 @@ def _scan_asm(src: str) -> list[dict[str, Any]]:
         if word in ("cglobal", "label"):
             open_run = sym
         else:
-            if kind == "const" and not re.search(r"^\s*endconst\b", text, re.M):
+            if kind == "const" and not has_endconst:
                 continue
             blocks.append(sym)
     finish(len(lines))

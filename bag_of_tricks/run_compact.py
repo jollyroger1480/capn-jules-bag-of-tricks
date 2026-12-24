@@ -288,20 +288,25 @@ def cli_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true")
 
 
-def _test_command(extra: list[str]) -> tuple[list[str], Path] | None:
-    """The test command of the current folder, else of its git root, and where to run it."""
+def _test_commands(extra: list[str]) -> tuple[list[list[str]], Path] | None:
+    """The test command of the current folder, else of its git root, after the build it needs, and where to run them."""
     from .ctx_pack import detect_test_commands
 
     here = Path.cwd()
     root = git_root(here) or here
     for folder in dict.fromkeys((here, root)):
+        build: list[list[str]] = []
         for line in detect_test_commands(folder):
             words = shlex.split(line)
+            if words[:2] == ["cmake", "-B"] and not (folder / words[2] / "CMakeCache.txt").exists():  # not configured yet
+                build = [words]
+            if words[:2] == ["cmake", "--build"]:  # ctest runs what was built last; the other tools build by themselves
+                build = [*build, words]
             if not RUNS_TESTS & {Path(words[0]).name, *words[1:]}:  # `cmake --build build` only builds
                 continue
             if words[0] in ("npm", "cargo") and extra:
                 words.append("--")
-            return [*words, *extra], folder
+            return [*(build if words[0] == "ctest" else []), [*words, *extra]], folder
     return None
 
 
@@ -314,13 +319,14 @@ def cli_run(args: argparse.Namespace) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     cwd = None
+    cmds = [cmd]
     if args.test:
-        found = _test_command(cmd)
+        found = _test_commands(cmd)
         if found is None:
             print("bag run --test: no test command found here; use: bag run -- <cmd...>", file=sys.stderr)
             return 2
-        cmd, cwd = found
-    if not cmd:
+        cmds, cwd = found
+    if not cmds[0]:
         print("bag run: no command given (usage: bag run -- <cmd...>)", file=sys.stderr)
         return 2
     old_term = None
@@ -329,14 +335,21 @@ def cli_run(args: argparse.Namespace) -> int:
     except ValueError:  # not the main thread
         pass
     try:
-        result = run_compact(cmd, cwd=cwd, timeout=args.timeout, tail=args.tail, max_chars=args.max_chars)
+        tokens, left = 0, args.timeout
+        for cmd in cmds:  # a step that fails is the last one, and the one reported
+            result = run_compact(cmd, cwd=cwd, timeout=left, tail=args.tail, max_chars=args.max_chars)
+            tokens += file_tokens(result["log_path"])
+            if result["exit"] != 0:
+                break
+            if left is not None:  # --timeout is for all steps together
+                left = max(0.001, left - result["seconds"])
     except (OSError, ValueError) as exc:
         print(f"bag run: {strip_control(str(exc))}", file=sys.stderr)
         return 2
     finally:
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
-    args.plain_tokens = file_tokens(result["log_path"])
+    args.plain_tokens = tokens
     if args.json:
         print(json.dumps({k: v for k, v in result.items() if k != "text"}, indent=2))
     else:

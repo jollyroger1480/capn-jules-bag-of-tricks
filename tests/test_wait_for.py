@@ -1,6 +1,7 @@
 """`bag wait`: processes, units, and log lines, always with a time limit."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -45,7 +46,7 @@ def test_pid_without_pidfd(job, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_cmd_does_not_match_the_shell_that_asks(job) -> None:
-    mark = "bag-wait-mark-7731"
+    mark = f"bag-wait-mark-{os.getpid()}"
     root = Path(__file__).resolve().parents[1]
     bag = f"{sys.executable} -m bag_of_tricks wait cmd {mark} -t 10"
     alone = subprocess.run(["bash", "-c", f"{bag}; echo rc=$?"], cwd=root, capture_output=True, text=True, timeout=30)

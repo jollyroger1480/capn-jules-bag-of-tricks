@@ -33,8 +33,9 @@ OTHER_RES = (
 )
 RUSTC_ERROR_RE = re.compile(r"error(?:\[E\d+\])?: ")
 RUSTC_DETAIL_RE = re.compile(r"\s*\d*\s*\|.*?\^+ (\S.*)|\s*= note: (expected .*)|\s+(found .*)")  # `^^^ expected X, found Y`
-# Says less than the panic or the error it belongs to.
-RUST_ECHO_RE = re.compile(r"test \S+(?: - should panic)? \.\.\. FAILED$|For more information about (?:this error|an error), try")
+RUST_FAILED_RE = re.compile(r"test (\S+)(?: - should panic)? \.\.\. FAILED$")
+RUST_THREAD_RE = re.compile(r"\s*thread '([^']+)'")
+RUST_ECHO_RE = re.compile(r"For more information about (?:this error|an error), try")  # says less than the error above it
 MAX_DETAILS = 6
 LIBRARY_DIRS = {"site-packages", "dist-packages", "node_modules", ".venv", "venv", ".cargo", ".rustup"}
 MAX_INPUT = 20_000_000
@@ -98,7 +99,13 @@ def _messages(lines: list[str]) -> list[str]:
     if any(PANIC_RE.match(lines[i][:2000]) or RUSTC_ERROR_RE.match(lines[i]) for i in picked):
         details = {i: _details(lines, i) for i in picked}
         told = {ln.strip() for group in details.values() for ln in group}
-        picked = {i for i in picked if not RUST_ECHO_RE.match(lines[i]) and redact(lines[i].strip())[:LINE_CHARS] not in told}
+        # `test x ... FAILED` says less than the panic of x, but is all there is on a test that returned Err or did not panic.
+        panicked = {m[1] for i in picked if PANIC_RE.match(lines[i][:2000]) and (m := RUST_THREAD_RE.match(lines[i]))}
+        picked = {
+            i for i in picked
+            if not RUST_ECHO_RE.match(lines[i]) and redact(lines[i].strip())[:LINE_CHARS] not in told
+            and not ((m := RUST_FAILED_RE.match(lines[i])) and m[1] in panicked)
+        }
     order = sorted(picked)
     if len(order) > MAX_MESSAGES:
         half = MAX_MESSAGES // 2

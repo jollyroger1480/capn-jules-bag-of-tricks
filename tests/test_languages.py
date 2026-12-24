@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import os
+import random
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -14,7 +17,8 @@ from bag_of_tricks.ctx_pack import build_context_pack, detect_test_commands
 from bag_of_tricks.err_slice import slice_errors
 from bag_of_tricks.languages import language_of
 from bag_of_tricks.repo_map import build_repo_map
-from bag_of_tricks.slicer import list_symbols, slice_symbol
+from bag_of_tricks.slicer import _merge, list_symbols, slice_symbol
+from bag_of_tricks.syms_scan import scan_symbols
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -318,6 +322,85 @@ def test_shell_subshell_functions(tmp_path: Path, backend) -> None:
     assert {name: lines for (_, name), lines in got.items()} == {"one": (2, 2), "two": (3, 5), "three": (6, 8), "four": (9, 9)}
 
 
+MOVE_IRQS = r'''move_irqs() {
+  guarded=" $(guarded_irqs | tr '\n' ' ')" timing=$(timing_cpus) rest=$(other_cpus | paste -sd,)
+  for f in "$R"/proc/irq/[0-9]*/smp_affinity_list; do
+    n=${f%/*} n=${n##*/}
+    { read -r now < "$f"; } 2>/dev/null || continue
+  done
+}
+'''
+
+
+def test_shell_functions_end_at_their_brace(tmp_path: Path, backend) -> None:
+    assert table(put(tmp_path, "a.sh", MOVE_IRQS)) == {("func", "move_irqs"): (1, 7)}
+    text = "hold() {\n  coproc HOLD { flock 9; cat; }\n  echo \"$HOLD_PID\"\n}\nnext() {\n  :\n}\n"
+    assert table(put(tmp_path, "b.sh", text)) == {("func", "hold"): (1, 4), ("func", "next"): (5, 7)}
+
+
+def test_merge_takes_the_end_at_the_closing_brace() -> None:
+    lines = ["f() {", "  a", "  }", "  b", "}", "}"]
+    sym = {"name": "f", "kind": "func", "start": 1, "line": 1}
+    for parsed, scanned, end in ((3, 5, 5), (5, 3, 5), (4, 3, 4)):  # the last: neither one, so the parser stays
+        got = _merge([{**sym, "end": parsed, "broken": False}], [{**sym, "end": scanned}], lines, "shell")
+        assert [s["end"] for s in got] == [end]
+
+
+def test_rust_raw_strings_that_look_open(tmp_path: Path, backend) -> None:
+    text = 'fn a(s: &str) -> String {\n    s.replace(r"\\", r"\")\n}\nfn b() { c(r#"}"#, br"{", "{") }\nfn d() {}\n'
+    assert table(put(tmp_path, "a.rs", text)) == {("fn", "a"): (1, 3), ("fn", "b"): (4, 4), ("fn", "d"): (5, 5)}
+
+
+def test_cpp_macro_before_the_return_type(tmp_path: Path, backend) -> None:
+    text = "EXPORT std::string to_string(int s) {\n  return x;\n}\nEXPORT bool url::parse(int s) {\n  return 1;\n}\n"
+    assert table(put(tmp_path, "a.cpp", text)) == {("func", "to_string"): (1, 3), ("func", "url.parse"): (4, 6)}
+    text = "UWord VG_REGPARM(1) MC_(load16)( Addr a ) {\n   return 1;\n}\nV128 REGPARM(3)\n     mul ( int a )\n{\n   return a;\n}\n"
+    assert table(put(tmp_path, "b.c", text)) == {("func", "MC_(load16)"): (1, 3), ("func", "mul"): (4, 8)}
+    text = "const STACK_OF(X509) *get_chain(const SSL *s) {\n  return s->chain;\n}\n"
+    assert table(put(tmp_path, "c.c", text)) == {("func", "get_chain"): (1, 3)}
+
+
+@pytest.mark.parametrize("default", ["", ", bool b = false"])
+def test_cpp_function_with_two_headers(tmp_path: Path, backend, default: str) -> None:
+    text = f"#if A\nstatic int f(int a{default})\n#else\nstatic int f(int a)\n#endif\n{{\n return 1;\n}}\n"
+    assert table(put(tmp_path, "a.cpp", text))[("func", "f")] == (4, 8)
+
+
+def test_c_functions_start_at_their_own_line(tmp_path: Path, backend) -> None:
+    one = "static VG_REGPARM(1)\nvoid log_1(Info* n)\n{\n   n->a++;\n}\n\n"
+    text = one + "// Two.\n" + one.replace("1", "2") + one.replace("1", "3")
+    assert table(put(tmp_path, "a.c", text)) == {("func", "log_1"): (1, 5), ("func", "log_2"): (8, 12), ("func", "log_3"): (14, 18)}
+
+
+def test_scan_of_unbalanced_code_is_linear() -> None:
+    cases = {
+        "rust": ("fn a(", "unsafe ", "pub(", "mod a {\n"),
+        "c": ("struct a {", "struct a {;", "int a = {", "int f() {\n"),
+        "cpp": ("namespace a {", "class a {\nvoid f() {\n"),
+        "js": ("function a<", "const a = b => c +\n", "function a:\n", "class a {"),
+        "asm": ("const a\n", " \n"),
+    }
+    start = time.process_time()
+    for lang, units in cases.items():
+        for unit in units:
+            scan_symbols(unit * (40_000 // len(unit)), lang)
+    assert time.process_time() - start < 30  # one of these alone took minutes, or never ended
+    names = [s["name"] for s in scan_symbols("fn a() {}\nfn b(\nfn c() {}\n\nfn d() {}\n", "rust")]
+    assert {"a", "d"} <= set(names)
+
+
+def test_ranges_never_end_before_they_start(tmp_path: Path, backend) -> None:
+    pick = random.Random(5)
+    for name, text in (("a.c", C + C_MACROS), ("a.cpp", CPP), ("a.rs", RUST), ("a.ts", TS), ("a.sh", SHELL)):
+        for _ in range(40):
+            broken = text
+            for _ in range(pick.randint(1, 6)):
+                at = pick.randrange(len(broken))
+                broken = broken[:at] + pick.choice(["", "{", "}", "(", ")", '"', "\n#if X\n", "/*"]) + broken[at + pick.randint(0, 30):]
+            for sym in list_symbols(put(tmp_path, name, broken)):
+                assert 1 <= sym["start"] <= sym["end"] <= broken.count("\n") + 1, (name, sym, broken)
+
+
 def test_unknown_language_says_so(tmp_path: Path, capsys) -> None:
     path = put(tmp_path, "a.zig", "function add() { }\n")
     assert list_symbols(path) == []
@@ -438,6 +521,28 @@ def test_err_reads_a_rust_panic(tmp_path: Path, backend) -> None:
     assert (res["frames"][0]["line"], res["frames"][0]["in"]) == (7, ["tests.adds"])
 
 
+def test_err_keeps_failed_tests_without_a_panic(tmp_path: Path) -> None:
+    lone = "test tests::must_panic - should panic ... FAILED\n\nerror: test failed, to rerun pass `--lib`\n"
+    assert slice_errors(lone, cwd=tmp_path)["messages"][0] == "test tests::must_panic - should panic ... FAILED"
+
+    both = """test tests::a ... FAILED
+test tests::b ... FAILED
+
+---- tests::a stdout ----
+
+thread 'tests::a' (12) panicked at src/lib.rs:7:17:
+boom
+
+---- tests::b stdout ----
+Error: "no such widget"
+
+error: test failed, to rerun pass `--lib`
+"""
+    messages = slice_errors(both, cwd=tmp_path)["messages"]
+    assert "test tests::b ... FAILED" in messages and "test tests::a ... FAILED" not in messages
+    assert "thread 'tests::a' (12) panicked at src/lib.rs:7:17:" in messages
+
+
 def test_err_keeps_the_types_rustc_names(tmp_path: Path) -> None:
     messages = slice_errors(RUSTC, cwd=tmp_path)["messages"]
     assert messages == [
@@ -482,12 +587,27 @@ def test_test_commands_come_from_the_build_files(tmp_path: Path) -> None:
     assert detect_test_commands(autotools)[-1] == "make regtest"
 
 
-def test_run_test_skips_the_build_steps(tmp_path: Path, monkeypatch) -> None:
-    from bag_of_tricks.run_compact import _test_command
-
+def test_run_test_builds_a_cmake_repo_first(tmp_path: Path, monkeypatch, capsys) -> None:
     put(tmp_path, "CMakeLists.txt", "enable_testing()\n")
+    log = tmp_path / "log"
+    for tool in ("cmake", "ctest"):
+        put(tmp_path, f"bin/{tool}", f'#!/bin/sh\necho "{tool} $*" >> "{log}"\necho "{tool} ran"\nexit "${{{tool}_exit:-0}}"\n').chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
     monkeypatch.chdir(tmp_path)
-    assert _test_command([])[0] == ["ctest", "--test-dir", "build"]
+    assert main(["run", "--test"]) == 0  # no build folder yet
+    assert log.read_text().splitlines() == ["cmake -B build", "cmake --build build", "ctest --test-dir build"]
+
+    log.unlink()
+    put(tmp_path, "build/CMakeCache.txt", "")
+    assert main(["run", "--test", "--", "-R", "url"]) == 0
+    assert log.read_text().splitlines() == ["cmake --build build", "ctest --test-dir build -R url"]
+    assert "ctest ran" in capsys.readouterr().out
+
+    log.unlink()
+    monkeypatch.setenv("cmake_exit", "7")  # code that does not compile must not pass on yesterday's binaries
+    assert main(["run", "--test"]) == 7
+    assert log.read_text().splitlines() == ["cmake --build build"]
+    assert "# test: cmake --build build" in capsys.readouterr().out
 
 
 def test_map_lists_public_items(tmp_path: Path, backend) -> None:
@@ -507,6 +627,23 @@ def test_map_lists_public_items(tmp_path: Path, backend) -> None:
     assert "defs: interface Shape, enum Color, class Store, total(), load()" in text
     assert "blend_8bpc()" in text and "one(), two(), three(), four()" in text
     assert "NAMES" not in text and "first()" not in text
+
+
+def test_map_is_read_again_with_another_parser(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    put(repo, "a.py", "def f(): pass\n")
+    put(repo, "b.c", "int g(void) { return 1; }\n")
+
+    def parsed(version: str) -> int:
+        monkeypatch.setattr(syms_tree, "parser_version", lambda: version)
+        return build_repo_map(repo, cache_dir=tmp_path / "cache")["parsed"]
+
+    assert [parsed(v) for v in ("", "", "tree_sitter=1", "tree_sitter=1", "tree_sitter=2", "")] == [2, 0, 1, 0, 1, 1]
+
+
+def test_parser_version(monkeypatch, backend) -> None:
+    version = syms_tree.parser_version()
+    assert version == "" if backend == "stdlib" else re.match(r"tree_sitter=\d.* tree_sitter_rust=\d", version)
 
 
 def test_ctx_of_a_large_repo_lists_crates_by_size(tmp_path: Path, backend) -> None:

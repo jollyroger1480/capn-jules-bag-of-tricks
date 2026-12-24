@@ -24,6 +24,12 @@ LONG_LINE_RE = re.compile(r"[^\n]{20000}")  # minified or data: slow to parse, a
 _parsers: dict[str, Any] = {}
 
 
+def _site_folders() -> list[str]:
+    import site
+
+    return [*([] if os.environ.get("PYTHONNOUSERSITE") else [site.getusersitepackages()]), *site.getsitepackages()]
+
+
 def _import(name: str) -> Any:
     """Import a package that may live where `python3 -S` does not look.
 
@@ -33,9 +39,7 @@ def _import(name: str) -> Any:
     try:
         return importlib.import_module(name)
     except ImportError:
-        import site
-    extra = [] if os.environ.get("PYTHONNOUSERSITE") else [site.getusersitepackages()]
-    extra = [p for p in [*extra, *site.getsitepackages()] if p not in sys.path]
+        extra = [p for p in _site_folders() if p not in sys.path]
     sys.path.extend(extra)
     try:
         return importlib.import_module(name)
@@ -56,6 +60,21 @@ def _parser(lang: str) -> Any:
         except (ImportError, AttributeError, TypeError, ValueError, OSError):  # absent, or versions that do not match
             _parsers[lang] = None
     return _parsers[lang]
+
+
+def parser_version() -> str:
+    """The installed tree-sitter packages, or "" when the standard library scan answers. Read from their metadata: nothing is loaded."""
+    if os.environ.get("BAG_NO_TREE_SITTER"):
+        return ""
+    from importlib.metadata import distributions
+
+    folders = list(dict.fromkeys([*sys.path, *_site_folders()]))
+    found: dict[str, str] = {}
+    for name in ("tree_sitter", *sorted({module for module, _ in GRAMMARS.values()})):
+        for dist in distributions(name=name, path=folders):
+            found[name] = dist.version
+            break
+    return " ".join(f"{name}={version}" for name, version in found.items()) if "tree_sitter" in found else ""
 
 
 def tree_symbols(src: str, lang: str) -> tuple[list[dict[str, Any]], bool] | None:
@@ -153,6 +172,9 @@ PREFIXED_RE = re.compile(rb"[\s*]*\w*_\(\s*\w+\s*\)\s*$")  # `extern Int VG_(cou
 
 def _c_name(node: Any) -> str:
     """`ns::Type<A, B>::name<T>` -> `ns.Type.name`."""
+    if node.has_error:  # `EXPORT std::string to_string(` reads as one name: only its last part is sure
+        while (last := node.child_by_field_name("name")) is not None:
+            node = last
     name = _text(node)
     if "operator" not in name:
         while (short := re.sub(r"<[^<>]*>", "", name)) != name:
@@ -273,6 +295,8 @@ class _C(_Walk):
 
 class _Shell(_Walk):
     def visit(self, node: Any, owner: str) -> None:
+        if node.type == "command_name" and node.text in (b"}", b"do", b"done", b"then", b"fi", b"esac"):
+            self.doubtful = True  # the end of a block it had closed too early, read as a command
         if node.type == "function_definition":
             name = node.child_by_field_name("name")
             if name is not None:

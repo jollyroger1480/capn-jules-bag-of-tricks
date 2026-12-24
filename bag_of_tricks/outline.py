@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from .json_peek import infer_schema
+from .languages import CODE_EXTS, script_language
 from .safety import file_tokens, is_secret_name, mask, read_capped, redact, strip_control
-from .slicer import list_symbols, script_language
+from .slicer import list_symbols
 
 MARKDOWN_EXTS = {".md", ".markdown", ".mdx", ".mdown"}
 YAML_EXTS = {".yml", ".yaml"}
 TOML_EXTS = {".toml"}
 JSON_EXTS = {".json"}
-CODE_EXTS = {".py", ".pyi", ".sh", ".bash", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
 MAX_BYTES = 20_000_000
 VALUE_CHARS = 60
 FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
@@ -349,7 +349,7 @@ def outline(path: Path, *, depth: int = 3, max_lines: int = 80) -> dict[str, Any
 
 
 def cli_args(p: Any) -> None:
-    p.add_argument("file", type=Path, help="File to outline (.md/.yaml/.toml/.json/.py/.sh/.js/.ts/other)")
+    p.add_argument("file", type=Path, help="File to outline (.md/.yaml/.toml/.json/code/other)")
     p.add_argument("-d", "--depth", type=int, default=3, help="Max Markdown heading depth (default: 3)")
     p.add_argument("-n", "--max-lines", type=int, default=80, help="Max outline lines (default: 80)")
     p.add_argument("--json", action="store_true")

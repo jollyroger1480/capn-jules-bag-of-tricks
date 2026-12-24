@@ -39,6 +39,7 @@ SUMMARY_RE = re.compile(
     r"|^(?:ok|FAIL)\s+\S+"
     r"|\bno tests ran\b)"
 )
+RUNS_TESTS = {"test", "check", "regtest", "pytest", "ctest"}
 MAX_LOGS = 30
 MAX_SUMMARIES = 8
 MAX_ERRORS = 20
@@ -296,7 +297,7 @@ def _test_command(extra: list[str]) -> tuple[list[str], Path] | None:
     for folder in dict.fromkeys((here, root)):
         for line in detect_test_commands(folder):
             words = shlex.split(line)
-            if "build" in words:
+            if not RUNS_TESTS & {Path(words[0]).name, *words[1:]}:  # `cmake --build build` only builds
                 continue
             if words[0] in ("npm", "cargo") and extra:
                 words.append("--")

@@ -1,4 +1,4 @@
-## Discovery and efficiency rule (Cap'n Jules' Bag of Tricks v2.4)
+## Discovery and efficiency rule (Cap'n Jules' Bag of Tricks v2.5)
 
 Before running `find`, `ls -R`, SSH directory sweeps, raw `git diff`, whole-file reads, or dumping JSON blobs and build logs:
 
@@ -6,7 +6,7 @@ Before running `find`, `ls -R`, SSH directory sweeps, raw `git diff`, whole-file
 2. Look up projects, models, or remote host paths: `bag find <keywords>`
 3. Look up CLI scripts or MCP wrappers: `bag tool <keywords>`
 4. Scan signatures, flags, and hazards in a repo or one script: `bag map <repo|file> --print`
-5. Read functions, classes, or a line range instead of a whole file: `bag slice <file> <symbol...>` or `bag slice <file> 120-180` (`--callers` adds who uses them)
+5. Read functions, classes, or a line range instead of a whole file: `bag slice <file> <symbol...>` or `bag slice <file> 120-180` (`--callers` adds who uses them); works for Python, Rust, C, C++, assembly, shell, JS, and TS
 6. Review changes without lockfiles or binaries: `bag diff [base] [--staged]`
 7. Inspect large JSON files or API payloads: `bag json <file|->`
 8. Strip progress bars and pull just the error window from logs: `bag log <logfile>`

@@ -1,9 +1,9 @@
-"""Incremental AST & shell codemap generator (`bag map`).
+"""Incremental codemap generator (`bag map`).
 
 Builds one ultra-compact `<name>.map` per repository showing per-file:
   - Module docstring (first line)
   - Extracted CLI flags & subcommands (via static AST, never executes -h)
-  - Public function/class signatures
+  - Public function/class signatures; for Rust, C, C++, assembly, JS and TS the public items by name
   - Static hazard tags ([ssh], [sudo], [rm], [flock], [paid-api], [live-write], [runs-on-h])
 
 Incremental cache: `<name>.cache.json` tracks `(mtime_ns, size, summary)` per file.
@@ -23,9 +23,10 @@ import subprocess
 import time
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import get_cache_dir
+from .languages import CODE_EXTS, EXT_LANG, language_of
 from .safety import private_dir, read_capped, write_private
 from .tool_index import HELP_SH_RE, LIVE_WRITE_RE, MAIN_RE, PAID_API_RE, python_handles_help
 
@@ -33,7 +34,6 @@ IGNORE_DIRS = {
     ".git", "__pycache__", ".pytest_cache", "node_modules", "target",
     "venv", ".venv", "dist", "build", "out", ".mypy_cache", ".ruff_cache",
 }
-SCRIPT_EXTS = {".py", ".sh", ".bash"}
 MAX_DEFS = 12
 MAX_SH_FUNCS = 10
 MAX_FLAGS = 16
@@ -50,8 +50,10 @@ HAZARD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("paid-api", PAID_API_RE),
     ("live-write", LIVE_WRITE_RE),
 ]
-SH_FUNC_RE = re.compile(r"^[ \t]*(?:function[ \t]+)?([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\([ \t]*\)[ \t]*\n?[ \t]*\{", re.M)
 SH_FLAG_RE = re.compile(r"(?:^|[\s(|])(--[a-z0-9][a-z0-9-]*|-[a-zA-Z])(?=[)\s|=:])")
+
+
+CACHE_FORMAT = 2  # raise it when summaries change, so that unchanged files are read again
 
 
 def maps_dir(cache_dir: Path | None = None) -> Path:
@@ -137,7 +139,7 @@ def _summarize_shell(path: Path, max_defs: int = MAX_SH_FUNCS, *, root: Path | N
         if s.startswith("#") and len(s) > 2:
             doc = s.lstrip("#").strip()[:DOC_LEN]
             break
-    funcs = _capped([f"{m.group(1)}()" for m in SH_FUNC_RE.finditer(src)], max_defs)
+    funcs = _capped(public_items(src, "shell"), max_defs)
     flags = _capped(sorted(set(SH_FLAG_RE.findall(src))), 12)
     hazards: set[str] = set()
     if not HELP_SH_RE.search(src) and len(src.splitlines()) > 4:
@@ -155,6 +157,58 @@ def _summarize_shell(path: Path, max_defs: int = MAX_SH_FUNCS, *, root: Path | N
     }
 
 
+def public_items(src: str, lang: str) -> list[str]:
+    """What a file offers to others, by name: `parse()`, `struct Url`."""
+    from .slicer import source_symbols
+
+    lines = src.split("\n")
+    exports = lang in ("js", "ts", "tsx") and re.search(r"^\s*export\b", src, re.M)
+    out: dict[str, None] = {}
+    for sym in source_symbols(src, lang):
+        name, kind = sym["name"], sym["kind"]
+        head = " ".join(lines[sym["start"] - 1:sym["line"]])
+        if lang == "rust":
+            public = "#[macro_export]" in head if kind == "macro" else kind != "impl" and re.match(r"\s*pub\b(?!\s*\()", lines[sym["line"] - 1])
+        elif lang == "asm":
+            if re.search(r"[\\%]", name):  # put together by a macro
+                continue
+            public = kind in ("func", "macro") or re.search(rf"\.glob[a]?l\s+{re.escape(name)}\b", src)
+        elif lang in ("c", "cpp"):
+            public = kind not in ("macro", "var") and not re.search(r"\bstatic\b", head)
+        elif lang == "shell":
+            public = True
+        else:  # without any export (a script, CommonJS): what stands at the left margin
+            public = re.match(r"\s*export\b", head) if exports else not head[:1].isspace()
+        if public and ("." not in name or lang in ("asm", "shell")):
+            is_function = kind in ("fn", "func", "decl") and not name.endswith(")")  # VG_(name) already reads as one
+            out[f"{name}()" if is_function else name if name.endswith(")") else f"{kind} {name}"] = None
+    return list(out)
+
+
+def _summarize_code(path: Path, max_defs: int = MAX_DEFS, *, root: Path | None = None) -> dict[str, Any]:
+    src = read_capped(path, root=root, max_bytes=MAX_SOURCE_BYTES)
+    lang = language_of(path, src) or "c"
+    doc = re.search(r"^//!\s*(?:#+\s*)?(\S.*)", src[:4000], re.M) if lang == "rust" else None
+    return {
+        "kind": lang,
+        "doc": doc[1].strip()[:DOC_LEN] if doc else "",
+        "defs": _capped(public_items(src, lang), max_defs),
+        "flags": [],
+        "subcmds": [],
+        "hazards": [],
+    }
+
+
+def _summarizer(path: Path) -> Callable[..., dict[str, Any]] | None:
+    """What summarizes this file, or None when it does not belong in a map."""
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        return _summarize_python
+    if suffix not in CODE_EXTS or suffix in (".pyi", ".pyw") or path.name.endswith((".min.js", ".min.mjs")):
+        return None
+    return _summarize_shell if EXT_LANG[suffix] == "shell" else _summarize_code
+
+
 def _format_entry(rel: str, s: dict[str, Any]) -> list[str]:
     hz = " ".join(f"[{h}]" for h in s.get("hazards") or [])
     out = [f"{rel}  {hz}" if hz else rel]
@@ -170,10 +224,10 @@ def _format_entry(rel: str, s: dict[str, Any]) -> list[str]:
 
 
 def _map_single_file(path: Path) -> dict[str, Any]:
-    """Map one script: every public def is listed, nothing is cached or written."""
-    if path.suffix.lower() not in SCRIPT_EXTS:
-        raise ValueError(f"{path}: not a script ({', '.join(sorted(SCRIPT_EXTS))}); use `bag slice --list` or `bag grep`")
-    summarize = _summarize_python if path.suffix.lower() == ".py" else _summarize_shell
+    """Map one file: every public def is listed, nothing is cached or written."""
+    summarize = _summarizer(path)
+    if summarize is None:
+        raise ValueError(f"{path}: not a source file bag can map; use `bag outline` or `bag grep`")
     try:
         summary = summarize(path, max_defs=10_000)
     except OSError as exc:
@@ -213,7 +267,8 @@ def build_repo_map(
     prev_files: dict[str, dict[str, Any]] = {}
     if cache_file.is_file():
         try:
-            prev_files = json.loads(cache_file.read_text(encoding="utf-8")).get("files", {})
+            prev = json.loads(cache_file.read_text(encoding="utf-8"))
+            prev_files = prev.get("files", {}) if prev.get("format") == CACHE_FORMAT else {}
             if not isinstance(prev_files, dict):
                 prev_files = {}
         except (OSError, ValueError, AttributeError):
@@ -227,7 +282,8 @@ def build_repo_map(
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and not d.startswith("."))
         for fn in sorted(filenames):
             fp = Path(dirpath) / fn
-            if fp.suffix.lower() not in SCRIPT_EXTS:
+            summarize = _summarizer(fp)
+            if summarize is None:
                 continue
             rel = str(fp.relative_to(root))
             try:
@@ -242,7 +298,6 @@ def build_repo_map(
                 continue
             parsed += 1
             try:
-                summarize = _summarize_python if fp.suffix.lower() == ".py" else _summarize_shell
                 summary = summarize(fp, root=root)
             except OSError:
                 # One unreadable file (permissions, a symlink out of the repo, a device) must not kill the map.
@@ -262,7 +317,7 @@ def build_repo_map(
     # Nothing re-parsed and nothing added or removed: the files on disk are already right.
     unchanged = parsed == 0 and cur_files.keys() == prev_files.keys() and map_file.is_file()
     if not unchanged:
-        write_private(cache_file, json.dumps({"updated_at": int(time.time()), "root": str(root), "files": cur_files},
+        write_private(cache_file, json.dumps({"format": CACHE_FORMAT, "updated_at": int(time.time()), "root": str(root), "files": cur_files},
                                              separators=(",", ":")) + "\n")
         write_private(map_file, map_text)
 

@@ -493,14 +493,14 @@ def _cmd_map(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 def _cmd_slice(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     import re
 
-    from .slicer import list_symbols, secret_error, slice_lines, slice_many, slice_symbol
+    from .slicer import list_symbols, secret_error, slice_lines, slice_many, slice_symbol, unsupported_error
 
     if not args.file.is_file():
         print(f"File not found: {args.file}", file=sys.stderr)
         return 1
     if args.list_only or not args.symbols:
         syms = list_symbols(args.file)
-        refused = secret_error(args.file)
+        refused = secret_error(args.file) or (None if syms else unsupported_error(args.file))
         if args.json:
             _print_json(syms)
         if refused:

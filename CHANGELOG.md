@@ -2,6 +2,28 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.5.0] - 2026-12-24
+
+### Added
+
+- Rust, C, C++, assembly, JavaScript, TypeScript, and TSX in `slice`, `outline`, `grep`, `refs`, `diff`, `err`, `map`, and `ctx`, from one shared symbol list. It uses tree-sitter when installed (optional extra `languages`, pinned) and a standard-library scanner otherwise. `BAG_NO_TREE_SITTER=1` forces the scanner.
+- `bag ctx` shows a large Rust, C, C++, or JS repo as crates or folders by size with their public items.
+- `bag ctx` and `bag run --test` find the test command of `x`/`x.py`, meson, CMake, and autoconf repos from their files.
+
+### Changed
+
+- `bag slice` on a file in an unknown language says so and exits 2. It used to read it as JavaScript.
+- `bag map` covers every supported language, so the first run on a large repo takes longer. Codemap caches of older versions are rebuilt once.
+- `bag err` finds files named relative to the checkout when run from a subfolder.
+
+### Fixed
+
+- `bag err` keeps `undefined reference to` lines of a failed link, Rust panic messages with left/right, and rustc's `expected ..., found ...`.
+- `bag refs` finds definitions such as `pub const unsafe fn`, `macro_rules!`, `type`, `const`, C functions, `#define`, `cglobal`, and labels.
+- TypeScript class methods, interfaces, types, and enums are found, and so are bash functions with a `( ... )` body.
+- C and C++ functions inside regions a parser gives up on because of macros are found.
+- `pip install .` works: setuptools refused the checkout because it has several top-level folders.
+
 ## [2.4.0] - 2026-12-24
 
 ### Added

@@ -3,7 +3,7 @@
 Reads a traceback or compiler output, prints the error lines, and shows the source
 around the lines it names. That replaces the usual follow-up of opening each file.
 
-Understands Python, pytest, Node, Go, Rust, TypeScript, and `path:line[:col]` as
+Understands Python, pytest, Node, Go, Rust (rustc and panics), TypeScript, linkers, and `path:line[:col]` as
 printed by gcc, clang, mypy, eslint, and others.
 
 The input is not trusted: only regular files inside the project are opened, never
@@ -17,17 +17,25 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .languages import EXT_LANG
 from .log_compact import ERROR_LINE_RE, _clean_raw_lines, _traceback_ends
 from .safety import git_root, inside, redact, strip_control
 from .slicer import secret_error, slice_lines
 
 PY_RE = re.compile(r'\s*File "([^"]+)", line (\d+)')
+PANIC_RE = re.compile(r".{0,300}?\bpanicked at (?:.{0,300}, )?([^\s:'\",]+):(\d+):\d+:?\s*$")
 OTHER_RES = (
+    PANIC_RE,
     re.compile(r"\s*--> ([^:]+):(\d+):\d+\s*$"),  # rustc
     re.compile(r"([^\s(]+)\((\d+),\d+\): "),  # tsc
     re.compile(r"\s*at (?:[^()]{1,200} \()?(?:file://)?(/?[^\s():]+):(\d+):\d+\)?\s*$"),  # node
-    re.compile(r"\s*([^\s:()'\"]+\.\w+):(\d+)(?=[:\s]|$)"),  # gcc, mypy, pytest, go
+    re.compile(r"(?:\S*\bld(?:\.\w+)?: )?\s*([^\s:()'\"]+\.\w+):(\d+)(?=[:\s]|$)"),  # gcc, ld, mypy, pytest, go
 )
+RUSTC_ERROR_RE = re.compile(r"error(?:\[E\d+\])?: ")
+RUSTC_DETAIL_RE = re.compile(r"\s*\d*\s*\|.*?\^+ (\S.*)|\s*= note: (expected .*)|\s+(found .*)")  # `^^^ expected X, found Y`
+# Says less than the panic or the error it belongs to.
+RUST_ECHO_RE = re.compile(r"test \S+(?: - should panic)? \.\.\. FAILED$|For more information about (?:this error|an error), try")
+MAX_DETAILS = 6
 LIBRARY_DIRS = {"site-packages", "dist-packages", "node_modules", ".venv", "venv", ".cargo", ".rustup"}
 MAX_INPUT = 20_000_000
 MAX_SOURCE = 5_000_000
@@ -49,10 +57,34 @@ def _locations(lines: list[str]) -> list[tuple[str, int]]:
         for rx in OTHER_RES:
             m = rx.match(text)
             if m:
-                (named if ERROR_LINE_RE.search(text[m.end():]) else rest).append((m[1], int(m[2][:9])))
+                (named if rx is PANIC_RE or ERROR_LINE_RE.search(text[m.end():]) else rest).append((m[1], int(m[2][:9])))
                 break
     # Python prints the failing call last; everything else prints it first.
     return list(dict.fromkeys([*reversed(python), *named, *rest]))
+
+
+def _details(lines: list[str], at: int) -> list[str]:
+    """What the error on line `at` goes on to say: a panic's message and values, rustc's types, lld's references."""
+    text = lines[at][:2000]
+    out: list[str] = []
+    if PANIC_RE.match(text):
+        for ln in lines[at + 1:at + 1 + MAX_DETAILS]:
+            if ln.startswith(("note: ", "stack backtrace:", "thread '", "---- ", "failures:", "test ")):
+                break
+            out.append(ln.strip())
+    elif RUSTC_ERROR_RE.match(text):
+        for ln in lines[at + 1:at + 60]:
+            if ln.startswith(("error", "warning")):
+                break
+            m = RUSTC_DETAIL_RE.match(ln[:2000])
+            if m:
+                out.append(m[1] or m[2] or m[3])
+    elif "undefined symbol" in text:
+        for ln in lines[at + 1:at + 1 + MAX_DETAILS]:
+            if not ln.startswith(">>> "):
+                break
+            out.append(ln)
+    return [f"  {redact(ln)[:LINE_CHARS]}" for ln in out[:MAX_DETAILS]]
 
 
 def _messages(lines: list[str]) -> list[str]:
@@ -63,11 +95,18 @@ def _messages(lines: list[str]) -> list[str]:
             continue
         if text.startswith("E  ") or ERROR_LINE_RE.search(text[:2000]):
             picked.add(i)
+    if any(PANIC_RE.match(lines[i][:2000]) or RUSTC_ERROR_RE.match(lines[i]) for i in picked):
+        details = {i: _details(lines, i) for i in picked}
+        told = {ln.strip() for group in details.values() for ln in group}
+        picked = {i for i in picked if not RUST_ECHO_RE.match(lines[i]) and redact(lines[i].strip())[:LINE_CHARS] not in told}
     order = sorted(picked)
     if len(order) > MAX_MESSAGES:
         half = MAX_MESSAGES // 2
         order = order[:half] + order[-half:]
-    return list(dict.fromkeys(redact(lines[i].strip())[:LINE_CHARS] for i in order))
+    out: dict[tuple[str, ...], None] = {}
+    for i in order:
+        out[(redact(lines[i].strip())[:LINE_CHARS], *_details(lines, i))] = None
+    return [ln for group in out for ln in group]
 
 
 def _open_error(path: Path, root: Path) -> str | None:
@@ -101,6 +140,8 @@ def slice_errors(raw: str, *, cwd: Path | None = None, context: int = 4, frames:
         label = redact(strip_control(name))
         path = here / name
         why = _open_error(path, root)
+        if why == "no such file" and _open_error(root / name, root) is None:  # cargo names files from the workspace root
+            path, why = root / name, None
         if why is None and any(s["path"] == path and abs(s["line"] - number) <= context for s in shown):
             continue  # already in view
         if why is None and len(shown) >= max(1, frames):
@@ -115,6 +156,8 @@ def slice_errors(raw: str, *, cwd: Path | None = None, context: int = 4, frames:
             continue
         body = res["text"].splitlines()[1:]
         mark = f"{number:4d} |"
+        if EXT_LANG.get(path.suffix.lower()) not in (None, "python"):  # name what holds this line, not a neighbour
+            res = {**res, "enclosing": slice_lines(path, number, number)["enclosing"]}
         stale = not any(ln.startswith(mark) for ln in body)
         shown.append({
             "path": path, "file": label, "line": number, "in": res["enclosing"][:1],

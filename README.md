@@ -4,7 +4,7 @@
 
 I got tired of watching coding agents burn 32,000 tokens before writing a single line of code. Open a fresh chat on a multi-PC Linux setup and the same routine starts up every time: `find`, `ls -la`, SSH hops, 150 tool schemas dumped into context, a 600-line Python file opened top-to-bottom for one function, a lockfile-bloated `git diff`, and 200 lines of ANSI progress bars when a build breaks.
 
-This repo is the single CLI (`bag`) I built to stop that. It runs on Python 3.9+ standard library and SQLite FTS5, with two tiny JSON caches on disk (`locations.json` and `tools.json`) and zero pip installs.
+This repo is the single CLI (`bag`) I built to stop that. It runs on Python 3.9+ standard library and SQLite FTS5, with two tiny JSON caches on disk (`locations.json` and `tools.json`) and zero required pip installs. Optional parsers make Rust, C, C++, shell, JavaScript, and TypeScript exact (see [Languages](#languages)).
 
 > **Tip jar**
 > This toolkit is MIT licensed and free. If it saves your agents tokens or keeps your API bill down, you can drop a coin in the jar:
@@ -41,16 +41,16 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | `bag csv <file \| ->` | Column profile and sample rows of a CSV or TSV (`-r` rows, `--max-cols`, `--max-cell`). |
 | `bag recent [dir]` | What changed lately: uncommitted paths and last commits. `--mtime` adds files modified in the last `--days` (default 3). |
 | `bag run -- <cmd>` | Runs a command, prints the exit code, errors, and last lines (`--tail`), and keeps the full output in a log file. Passes the exit code through; `--timeout` kills the whole process group. `--test` finds and runs the repo's own test command. |
-| `bag err [file \| -]` | Takes a traceback or compiler output and prints the error lines plus the source around the lines it names. Python, pytest, Node, Go, Rust, TypeScript, and `path:line` output such as gcc or mypy. Opens only files inside the project. |
+| `bag err [file \| -]` | Takes a traceback or compiler output and prints the error lines plus the source around the lines it names. Python, pytest, Node, Go, Rust (panics with left/right, `expected ... found ...`), TypeScript, linker errors, and `path:line` output such as gcc or mypy. Opens only files inside the project. |
 | `bag svc [unit]` | State of a systemd unit and its last relevant log lines, user or system. Without a unit it lists the failed ones. Read-only. |
 | `bag sys` | This machine in a few lines: cores, load, RAM, swap, GPU, and free disk space. |
 | `bag stats` | How often each command ran, for whom, and an estimate of the tokens saved. `--days N`, `--by caller`. |
 | `bag find <words>` | Sub-millisecond SQLite FTS5 search over local projects, AI model folders, static paths, and parallel SSH hosts. |
 | `bag tool <words>` | Stemmed BM25 search across local CLIs (`~/bin`, `~/scripts`, `~/.local/bin`) and MCP wrapper folders, stamped with static danger flags. |
-| `bag ctx [repo]` | Single ~400-token cold-start pack: branch, dirty/untracked counts, top 12 changed paths, last 5 commits, detected test command, README lead, and trimmed codemap. |
-| `bag map [dir \| file]` | Incremental `(mtime_ns, size)` AST and shell codemap listing docstrings, CLI flags, subcommands, public signatures, and hazard tags. Point it at one `.py` or `.sh` file to list every public def in it; nothing is written to the cache. |
-| `bag slice <file> <symbol...>` | Pulls Python functions, classes, `Class.method`, or a line range like `120-180`, with imports and line numbers, instead of reading the whole file. Name several at once. `--callers` adds who uses each symbol in the repo. Includes `--list` and shell/JS/TS fallback. |
-| `bag diff [base] [--staged]` | Strips binaries, lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `poetry.lock`, `uv.lock`), minified bundles, and `.map` files, maps Python hunks to enclosing AST symbols, and caps tokens with `--max-tokens`. |
+| `bag ctx [repo]` | Single ~400-token cold-start pack: branch, dirty/untracked counts, top 12 changed paths, last 5 commits, detected test command (from `x.py`, `Cargo.toml`, `meson.build`, `CMakeLists.txt`, `configure.ac`, and others), README lead, and trimmed codemap. A big Rust, C, C++, or JS repo gets its crates or folders by size with their public items instead. |
+| `bag map [dir \| file]` | Incremental `(mtime_ns, size)` codemap of every [supported language](#languages), listing docstrings, CLI flags, subcommands, public signatures, and hazard tags. Point it at one file to list every public def in it; nothing is written to the cache. |
+| `bag slice <file> <symbol...>` | Pulls functions, classes, types, macros, `Class.method`, or a line range like `120-180`, with imports and line numbers, instead of reading the whole file. Name several at once. `--callers` adds who uses each symbol in the repo. `--list` shows every symbol. An unknown language gives an error and exit 2. |
+| `bag diff [base] [--staged]` | Strips binaries, lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `poetry.lock`, `uv.lock`), minified bundles, and `.map` files, maps hunks to their enclosing symbols, and caps tokens with `--max-tokens`. |
 | `bag json [file \| -]` | Infers a compact schema, reports raw vs peek token savings, and prints arrays of dicts (or top-level lists like `entries`, `tools`, `items`) as a pipe table capped at 48 chars per cell. |
 | `bag log [file \| -]` | Strips ANSI escapes and `\r` progress bars, collapses repeated lines with `(xN)`, and keeps `±context` lines around actual errors and tracebacks. |
 | `bag ports [--top N]` | Prints listening TCP ports (`ss -tulpn` with `/proc/net/tcp` and `tcp6` fallback), top active CPU/RAM processes without kernel/idle noise, and AMD/NVIDIA GPU busy percentage. |
@@ -94,6 +94,18 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | Wait for a job without a sleep loop | `bag wait` |
 | Review changes, then check for leaks | `bag diff`, `bag scrub .` |
 
+### Languages
+
+`slice`, `outline`, `grep`, `refs`, `diff`, `err`, `map`, and `ctx` share one symbol list per file:
+
+| Language | Files | Read with |
+|---|---|---|
+| Python | `.py`, `.pyw`, `.pyi` | `ast` |
+| Rust, C, C++, shell, JavaScript, TypeScript, TSX | `.rs`, `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.cu`, `.cuh`, `.sh`, `.bash`, `.zsh`, `.ksh`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.tsx` | tree-sitter when installed, otherwise a standard-library scanner |
+| Assembly | `.asm`, `.s`, `.S` | standard-library scanner: `cglobal`, `%macro`, `.macro`, `function`, `const`, labels |
+
+The scanner would rather miss a symbol than invent one. It also fills in the parts of macro-heavy C and C++ files that tree-sitter cannot parse. tree-sitter is imported only when such a file is read, so Python-only commands start as fast as before. `BAG_NO_TREE_SITTER=1` turns it off. The first `bag map` of a very large repo takes a while (about 40 seconds for 40,000 files); later runs read only changed files.
+
 ### Static danger flags (never runs `-h`)
 
 The tool indexer parses Python with `ast` and shell scripts with regex. It never executes a file and never probes `--help`. Risky scripts get stamped right in the search output so an agent sees the warning first:
@@ -132,7 +144,7 @@ Known limits:
 
 ## Pairing `bag` with 9 optional open-source CLIs
 
-`bag` stays pure Python stdlib on its own. When you want structural refactors, fast formatting, or LSP symbol lookups, drop these 9 open-source tools onto `PATH` alongside it. Full credit goes to their authors:
+`bag` runs on the Python stdlib on its own. When you want structural refactors, fast formatting, or LSP symbol lookups, drop these 9 open-source tools onto `PATH` alongside it. Full credit goes to their authors:
 
 - `ast-grep` ([ast-grep/ast-grep](https://github.com/ast-grep/ast-grep)) for AST-aware code search and rewrites
 - `difft` / Difftastic ([Wilfred/difftastic](https://github.com/Wilfred/difftastic)) for syntax-aware structural diffs
@@ -171,6 +183,14 @@ git clone https://github.com/jollyroger1480/capn-jules-bag-of-tricks.git
 cd capn-jules-bag-of-tricks
 ./install.sh
 ```
+
+Optional, on Python 3.11 or newer, the exact parsers for the [languages](#languages) other than Python (add `--break-system-packages` if pip says the environment is externally managed):
+
+```bash
+python3 -m pip install --user tree-sitter==0.27.0 tree-sitter-rust==0.24.2 tree-sitter-c==0.24.2 tree-sitter-cpp==0.23.4 tree-sitter-bash==0.25.1 tree-sitter-javascript==0.25.0 tree-sitter-typescript==0.23.2
+```
+
+`pip install '.[languages]'` in the checkout installs the same versions.
 
 Want the daily 4:15 AM low-I/O background refresh? Run `./install.sh --systemd` instead.
 

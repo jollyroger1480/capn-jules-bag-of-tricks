@@ -1418,7 +1418,8 @@ def test_ocr_checked_batch2_regressions(tmp_path: Path, monkeypatch, capsys) -> 
 
 
 def test_slicer_handles_function_expressions_template_literals_and_block_comments(tmp_path: Path) -> None:
-    from bag_of_tricks.slicer import JS_FUNC_RE, list_symbols, slice_symbol
+    from bag_of_tricks.slicer import list_symbols, slice_symbol
+    from bag_of_tricks.syms_scan import JS_FUNC_RE
 
     # Verify group capture stays clean on function expressions
     m = JS_FUNC_RE.match("export const handler = async function(req) {")

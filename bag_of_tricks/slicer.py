@@ -3,7 +3,8 @@
 Saves 80-95% context tokens when inspecting a specific symbol in a large script:
   - Python: exact AST node boundaries + decorators + line numbers + top-level imports
   - Supports dotted lookups (`ClassName.method_name`) and `--list` symbol inventory
-  - Shell / JS / TS: a small scanner that knows quotes, comments, heredocs and templates
+  - Rust, C, C++, shell, JS, TS: tree-sitter when it is installed, else a scan with the
+    standard library; assembly always by scan
   - Scripts without an extension are recognised by their `#!` line
 """
 from __future__ import annotations
@@ -11,35 +12,15 @@ from __future__ import annotations
 import ast
 import re
 import warnings
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
+from .languages import language_of
 from .safety import is_secret_name, redact, strip_control
 
-SHELL_EXTS = {".sh", ".bash", ".zsh", ".ksh"}
-PY_EXTS = {".py", ".pyw", ".pyi"}
-SHEBANG_RE = re.compile(r"^#!.*?\b(python|bash|dash|zsh|ksh|sh|node|nodejs|deno|bun)[\d.]*(?:\s|$)")
-# The body brace may sit on this line or (nothing but a comment left here) on the next one.
-SH_FUNC_RE = re.compile(
-    r"^\s*(?:function\s+([A-Za-z_][\w.:-]*)\s*(?:\(\s*\)\s*)?|([A-Za-z_][\w.:-]*)\s*\(\s*\)\s*)(?:\{|#|$)"
-)
-JS_FUNC_RE = re.compile(
-    r"^\s*(?:export\s+(?:default\s+)?)?(?:(?:declare|abstract|async)\s+){0,3}(?:"
-    r"function(?:\s*\*\s*|\s+)([A-Za-z_$][\w$]*)|"
-    r"class\s+([A-Za-z_$][\w$]*)|"
-    r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]{0,200}(?:=>[^=]{0,200}){0,4})?=\s*"
-    r"(?:async\s+)?(?:function\s*\*?(?:\s+[A-Za-z_$][\w$]*)?\s*\(|\(|<[^=()]{1,80}>\s*\(|[A-Za-z_$][\w$]*\s*=>)"
-    r")"
-)
-HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
-JS_STRING_RE = {
-    "'": re.compile(r"'[^'\\]*(?:\\.[^'\\]*)*'"),
-    '"': re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"'),
-    "/": re.compile(r"/(?![*/])(?:[^\\/\[]|\\.|\[(?:[^\]\\]|\\.)*\])+/"),
-}
-JS_REGEX_AFTER = re.compile(r"(?:^|[(,=:\[!&|?{;+*%~^-]|=>|\b(?:return|typeof|case|in|of))\s*$")
-FALLBACK_LINES = 40  # shown when no closing brace is found
 MAX_ALSO = 5
+SECONDARY_KINDS = ("decl", "impl")
 
 
 # --- loading -------------------------------------------------------------------
@@ -55,13 +36,20 @@ class _Source:
         self.lines = self.src.split("\n")
         if not self.lines[-1]:
             self.lines.pop()
-        self.lang = _language(path.suffix.lower(), self.lines[0] if self.lines else "")
+        self.lang = language_of(path, self.src)
         self.tree = _parse_python(self.src) if self.lang == "python" else None
 
     def symbols(self) -> list[dict[str, Any]]:
         if self.lang == "python":
             return _list_python_symbols(self.tree) if self.tree else []
-        return _list_regex_symbols(self.lines, self.lang, hash_comments=not self.path.suffix)
+        return source_symbols(self.src, self.lang) if self.lang else []
+
+    def unsupported(self) -> str | None:
+        """Why no symbol can be found here, or None."""
+        if self.lang or self.secret:
+            return None
+        what = f"'{self.path.suffix}' files" if self.path.suffix else "a file without a suffix or a known #! line"
+        return f"unsupported language: no symbols for {strip_control(what)}; use a line range like 120-180, or `bag grep`"
 
     def import_spans(self) -> list[tuple[int, int]]:
         body = self.tree.body if self.tree else []
@@ -71,30 +59,6 @@ class _Source:
         """Lines start..end (1-based, inclusive), safe to print."""
         # Redact before numbering: some patterns are anchored to the start of a line.
         return strip_control(redact("\n".join(self.lines[start - 1:end]))).split("\n") if end >= start > 0 else []
-
-
-def _language(suffix: str, first_line: str) -> str:
-    if suffix in PY_EXTS:
-        return "python"
-    if suffix in SHELL_EXTS:
-        return "shell"
-    if not suffix:
-        m = SHEBANG_RE.match(first_line[:200])
-        if m:
-            return {"python": "python", "node": "js", "nodejs": "js", "deno": "js", "bun": "js"}.get(m[1], "shell")
-    return "js"
-
-
-def script_language(path: Path) -> str | None:
-    """Language of an extensionless script from its `#!` line, else None."""
-    if path.suffix:
-        return None
-    try:
-        with path.open("rb") as fh:
-            first = fh.read(200).decode("utf-8", errors="replace").split("\n")[0]
-    except OSError:
-        return None
-    return _language("", first) if SHEBANG_RE.match(first) else None
 
 
 def _parse_python(src: str) -> ast.Module | None:
@@ -134,165 +98,49 @@ def _list_python_symbols(tree: ast.Module) -> list[dict[str, Any]]:
     return out
 
 
-# --- shell and JS --------------------------------------------------------------
+# --- every other language ------------------------------------------------------
 
-def _sh_block_end(lines: list[str], start: int, stop: int, words: set[str]) -> int | None:
-    """Line count up to the `}` closing the function at index `start`, or None."""
-    depth = 0
-    quote = ""
-    idx = start
-    while idx < stop:
-        ln = lines[idx]
-        heredocs: list[str] = []
-        i, n = 0, len(ln)
-        while i < n:
-            ch = ln[i]
-            if quote:
-                if ch == "\\" and quote != "'":
-                    i += 1
-                elif ch == quote[-1]:
-                    quote = ""
-            elif ch == "\\":
-                i += 1
-            elif ch == "#" and (i == 0 or ln[i - 1] in " \t;&|()"):  # not ${#arr[@]} or $#
-                break
-            elif ch in "'\"":
-                quote = "$'" if ch == "'" and i and ln[i - 1] == "$" else ch
-            elif ch == "<" and ln.startswith("<<", i):
-                if ln.startswith("<<<", i):
-                    i += 2
-                else:
-                    m = HEREDOC_RE.match(ln, i)
-                    if m and m[2] in words:
-                        heredocs.append(m[2])
-                        i = m.end() - 1
-            elif ch == "{":
-                depth += 1
-            elif ch == "}" and depth:
-                depth -= 1
-                if depth == 0:
-                    return idx + 1
-            i += 1
-        idx += 1
-        for word in heredocs:
-            while idx < stop and lines[idx].strip() != word:
-                idx += 1
-            idx += 1
-    return None
+def source_symbols(src: str, lang: str) -> list[dict[str, Any]]:
+    """Symbols from tree-sitter where it is installed, else from the standard library scan."""
+    from .syms_scan import scan_symbols
+    from .syms_tree import tree_symbols
+
+    parsed = tree_symbols(src, lang)
+    if parsed is None:
+        out = scan_symbols(src, lang)
+    else:
+        out, complete = parsed
+        if not complete:
+            out = _merge(out, scan_symbols(src, lang), nested=lang in ("shell", "js", "ts", "tsx"))
+    for sym in out:
+        sym.pop("broken", None)
+    return sorted(out, key=lambda s: (s["start"], -s["end"]))
 
 
-def _js_block_end(lines: list[str], start: int, stop: int, *, is_const: bool, hash_comments: bool) -> tuple[int | None, bool]:
-    """(line count up to the end of the function/class at index `start` or None, is it a function)."""
-    stack: list[str] = []  # ( [ { ` plus $ = `${`, T = type literal, B = the body itself
-    comment = arrow = False
-    prev = ""  # last two significant characters
-    for idx in range(start, stop):
-        ln = lines[idx]
-        dead: set[str] = set()  # quote characters with no partner left on this line
-        i, n = 0, len(ln)
-        while i < n:
-            ch = ln[i]
-            if comment:
-                j = ln.find("*/", i)
-                if j < 0:
-                    break
-                comment = False
-                i = j + 2
-                continue
-            if stack and stack[-1] == "`":
-                if ch == "\\":
-                    i += 1
-                elif ch == "`":
-                    stack.pop()
-                    prev = "`"
-                elif ch == "$" and ln.startswith("${", i):
-                    stack.append("$")
-                    prev = "{"
-                    i += 1
-                i += 1
-                continue
-            if ch.isspace():
-                i += 1
-                continue
-            if ch == "/" and ln.startswith("//", i):
-                break
-            if ch == "/" and ln.startswith("/*", i):
-                comment = True
-                i += 2
-                continue
-            if ch == "#" and hash_comments and (i == 0 or ln[i - 1].isspace()):
-                break
-            if ch in JS_STRING_RE and ch not in dead and (ch != "/" or JS_REGEX_AFTER.search(ln[max(0, i - 40):i])):
-                m = JS_STRING_RE[ch].match(ln, i)
-                if m:
-                    i = m.end()
-                    prev = '"'
-                    continue
-                dead.add(ch)  # an apostrophe in JSX text, not a string
-            if ch in "([`":
-                stack.append(ch)
-            elif ch == "{":
-                if stack:
-                    stack.append("{")
-                else:  # `): {a: number} {` and `<T = {}>`: a brace after these belongs to a type
-                    stack.append("T" if prev[-1:] in tuple(":|&<,=") else "B")
-            elif ch in ")]":
-                if stack and stack[-1] == ("(" if ch == ")" else "["):
-                    stack.pop()
-            elif ch == "}":
-                while stack and stack[-1] not in "{$TB":
-                    stack.pop()
-                if stack and stack.pop() == "B":
-                    return idx + 1, True
-            elif not stack:
-                if ch == ";":
-                    return idx + 1, arrow or not is_const
-                if ch == ">" and prev[-1:] == "=":
-                    arrow = True
-            prev = prev[-1:] + ch
-            i += 1
-        if stack or comment:
-            continue
-        follow = next((x for x in (ln2.strip() for ln2 in lines[idx + 1:min(stop, idx + 4)]) if x), "")
-        if is_const:  # an expression body ends where the statement does
-            done = prev != "=>" and prev[-1:] not in tuple("=,+-*&|?:<(.")
-            if done and not follow.startswith((".", "?", ":", "&&", "||", "+", "-", "*", "=", ",", "{")):
-                return idx + 1, arrow
-        elif JS_FUNC_RE.match(follow):  # overload or `declare` line without a body
-            return idx + 1, True
-    return None, True
+def _merge(parsed: list[dict[str, Any]], scanned: list[dict[str, Any]], *, nested: bool) -> list[dict[str, Any]]:
+    """The parser's symbols plus those it missed around the code it could not parse.
 
+    Where the parser had an error inside a symbol, the paired brackets know its end better.
+    """
+    def key(sym: dict[str, Any]) -> tuple[str, int]:
+        return sym["name"].rsplit(".", 1)[-1], sym["start" if sym["kind"] == "impl" else "line"]
 
-def _list_regex_symbols(lines: list[str], lang: str, *, hash_comments: bool) -> list[dict[str, Any]]:
+    found = {key(s): s for s in scanned}
     out: list[dict[str, Any]] = []
-    shell = lang == "shell"
-    rx = SH_FUNC_RE if shell else JS_FUNC_RE
-    words = {ln.strip() for ln in lines if len(ln) < 80} if shell else set()
-    misses = 0
-    for idx, ln in enumerate(lines):
-        m = rx.match(ln)
-        if not m:
-            continue
-        name = next((g for g in m.groups() if g), None)
-        if not name:
-            continue
-        # Unbalanced files: stop rescanning to the end of the file for every function.
-        stop = len(lines) if misses < 10 else min(len(lines), idx + 100)
-        if shell:
-            if not m[0].endswith("{"):
-                after = next((x for x in (s.strip() for s in lines[idx + 1:idx + 6]) if x and x[0] != "#"), "")
-                if not after.startswith("{"):
-                    continue
-            end = _sh_block_end(lines, idx, stop, words)
-        else:
-            end, is_func = _js_block_end(lines, idx, stop, is_const=bool(m[3]), hash_comments=hash_comments)
-            if not is_func:  # const total = (a + b) * 2
+    # A definition reported inside a function body is a misread statement.
+    bodies = [] if nested else sorted((s["start"], s["end"]) for s in scanned if s["kind"] in ("func", "method", "fn"))
+    starts = [start for start, _ in bodies]
+    for sym in parsed:
+        other = found.pop(key(sym), None)
+        if other:
+            if sym["broken"] or len(other["name"]) > len(sym["name"]):
+                sym = {**sym, "name": max(other["name"], sym["name"], key=len), "end": other["end"]}
+        elif sym["kind"] != "macro":
+            at = bisect_left(starts, sym["start"]) - 1
+            if at >= 0 and sym["start"] <= bodies[at][1]:
                 continue
-        if end is None:
-            misses += 1
-            end = min(len(lines), idx + FALLBACK_LINES)
-        out.append({"name": name, "kind": "func", "start": idx + 1, "end": end})
-    return out
+        out.append(sym)
+    return out + list(found.values())
 
 
 # --- public API ----------------------------------------------------------------
@@ -301,16 +149,27 @@ def list_symbols(path: Path) -> list[dict[str, Any]]:
     return _Source(Path(path)).symbols()
 
 
+def unsupported_error(path: Path) -> str | None:
+    """Why `path` cannot have symbols, or None when its language is known."""
+    return _Source(Path(path)).unsupported()
+
+
 def _match_symbol(syms: list[dict[str, Any]], symbol: str) -> list[dict[str, Any]]:
     """Exact name, else method suffix, else case-insensitive substring; every match of that tier."""
     if not symbol:
         return []
-    low = symbol.lower()
-    return (
-        [s for s in syms if s["name"] == symbol]
-        or [s for s in syms if s["name"].endswith("." + symbol)]
-        or [s for s in syms if low in s["name"].lower()]
-    )
+    # `ada::parser::parse` -> `ada.parser.parse`, `parser.parse`, `parse`: C++ namespaces are not part of a name here.
+    parts = symbol.split("::") if "::" in symbol else [symbol]
+    for i in range(len(parts)):
+        name = ".".join(parts[i:])
+        found = [s for s in syms if s["name"] == name] or [s for s in syms if s["name"].endswith("." + name)]
+        if found:
+            break
+    else:
+        low = ".".join(parts).lower()
+        found = [s for s in syms if low in s["name"].lower()]
+    # The code itself before a prototype, and the type before its `impl` blocks.
+    return sorted(found, key=lambda s: s["kind"] in SECONDARY_KINDS)
 
 
 def _also(matches: list[dict[str, Any]]) -> str:
@@ -360,7 +219,8 @@ def slice_symbol(path: Path, symbol: str, *, include_imports: bool = True, numbe
     syms = source.symbols()
     matches = _match_symbol(syms, symbol)
     if not matches:
-        return {"found": False, "file": str(path), "symbol": symbol, "available": [s["name"] for s in syms[:25]]}
+        missing = {"found": False, "file": str(path), "symbol": symbol, "available": [s["name"] for s in syms[:25]]}
+        return {**missing, "error": source.unsupported()} if source.unsupported() else missing
 
     target = matches[0]
     st, en = target["start"], target["end"]
@@ -484,9 +344,11 @@ def slice_many(
         out_parts.append(f"# --- {label} (L{block['start']}-{block['end']}{block['note']}) ---")
         out_parts.extend(_numbered(source.text(block["start"], block["end"]), block["start"], numbered))
     if missing:
-        out_parts.append(f"# missing: {', '.join(missing)}")
+        out_parts.append(f"# missing: {', '.join(missing)}" + (f" ({source.unsupported()})" if source.unsupported() else ""))
 
+    unsupported = source.unsupported() if missing else None
     return {
+        **({"error": unsupported} if unsupported and not kept else {}),
         "found": bool(kept),
         "file": str(path),
         "imports": imports,

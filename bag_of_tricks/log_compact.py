@@ -27,6 +27,7 @@ ERROR_LINE_RE = re.compile(
     r"(?:Error|Exception)\b|--- FAIL|"
     r"(?i:\b(?:fail:|panic:)|"
     r"\b(?:traceback|error|exception|fatal|failed|segfault|segmentation fault|"
+    r"undefined reference to|undefined symbol|multiple definition of|panicked at|"
     r"oom|out of memory|killed|exit(?:ed)? with code [1-9])\b)"
 )
 TRACEBACK = "Traceback (most recent call last)"

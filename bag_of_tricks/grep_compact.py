@@ -2,7 +2,7 @@
 
 One call answers "where is this text, and inside which function": hits are
 grouped per file, lines are trimmed, each file and the whole answer are capped
-with an explicit "+N more" count, and Python/shell/JS hits name their enclosing
+with an explicit "+N more" count, and hits in source files name their enclosing
 symbol so the next step can be `bag slice <file> <symbol>`.
 
 Uses ripgrep when present (respects .gitignore), else a pure-Python walk.
@@ -17,11 +17,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .languages import CODE_EXTS
 from .repo_map import IGNORE_DIRS
 from .safety import SECRET_GLOBS, is_secret_name, redact, strip_control
 from .slicer import list_symbols
 
-SYMBOL_EXTS = {".py", ".sh", ".bash", ".js", ".jsx", ".ts", ".tsx", ".mjs"}
 MAX_LINE = 120
 MAX_FILE_BYTES = 2_000_000
 RG_TIMEOUT = 30
@@ -132,18 +132,21 @@ def _py_hits(rx: re.Pattern[str], root: Path, globs: list[str]) -> list[tuple[st
     return hits
 
 
-def _enclosing(path: Path, line_nums: list[int]) -> dict[int, str]:
-    if path.suffix.lower() not in SYMBOL_EXTS:
-        return {}
+def _symbols(path: Path) -> list[dict[str, Any]]:
+    if path.suffix.lower() not in CODE_EXTS:
+        return []
     try:
-        syms = list_symbols(path)
+        return list_symbols(path)
     except Exception:  # a parse failure must never cost the search result
-        return {}
+        return []
+
+
+def _enclosing(syms: list[dict[str, Any]], line_nums: list[int]) -> dict[int, str]:
     out: dict[int, str] = {}
     for num in line_nums:
         best = None
         for s in syms:
-            if s["start"] <= num <= s["end"] and (best is None or s["start"] >= best["start"]):
+            if s["kind"] != "decl" and s["start"] <= num <= s["end"] and (best is None or s["start"] >= best["start"]):
                 best = s
         if best:
             out[num] = best["name"]
@@ -186,7 +189,7 @@ def compact_grep(
     for path, num, text in hits:
         by_file.setdefault(path, []).append((num, text))
     # Source files before data dumps, then most-hit first: that is usually the file wanted.
-    order = sorted(by_file, key=lambda p: (Path(p).suffix.lower() not in SYMBOL_EXTS, -len(by_file[p]), p))
+    order = sorted(by_file, key=lambda p: (Path(p).suffix.lower() not in CODE_EXTS, -len(by_file[p]), p))
 
     base = root if root.is_dir() else root.parent
     files_out: list[dict[str, Any]] = []
@@ -202,7 +205,7 @@ def compact_grep(
             same_as_shown += 1
             continue
         seen_text |= texts
-        names = _enclosing(Path(path), [n for n, _ in rows]) if symbols else {}
+        names = _enclosing(_symbols(Path(path)), [n for n, _ in rows]) if symbols else {}
         try:
             rel = os.path.relpath(path, base)
         except ValueError:

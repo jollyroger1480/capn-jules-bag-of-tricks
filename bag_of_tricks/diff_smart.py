@@ -1,8 +1,8 @@
 """AST-aware smart git diff (`bag diff`).
 
 Runs `git diff` (or `--cached` for `--staged`), filters out binaries, lockfiles,
-minified bundles, and generated source maps, maps Python hunk line ranges to
-enclosing AST symbols via `slicer.list_symbols()`, and caps rendered output cleanly
+minified bundles, and generated source maps, maps the hunk line ranges of source
+files to enclosing symbols via `slicer.list_symbols()`, and caps rendered output cleanly
 to a token budget with an explicit truncation footer and savings ratio.
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from .languages import CODE_EXTS
 from .safety import git_cmd, inside, is_secret_name, redact, strip_control
 from .slicer import list_symbols
 
@@ -196,7 +197,7 @@ def _new_side_symbols(repo: Path, rel: str, staged: bool) -> list[dict[str, Any]
     if proc.returncode != 0:
         return []
     with tempfile.TemporaryDirectory(prefix="bag-diff-") as td:
-        fp = Path(td) / "index.py"
+        fp = Path(td) / f"index{Path(rel).suffix}"
         fp.write_bytes(proc.stdout)
         return list_symbols(fp)
 
@@ -204,8 +205,7 @@ def _new_side_symbols(repo: Path, rel: str, staged: bool) -> list[dict[str, Any]
 def _analyze_section(repo: Path, sec: dict[str, Any], *, staged: bool = False) -> tuple[list[dict[str, Any]], int, int]:
     rel = sec["path"]
     lines = sec["lines"]
-    is_py = rel.lower().endswith(".py")
-    syms = _new_side_symbols(repo, rel, staged) if is_py else []
+    syms = _new_side_symbols(repo, rel, staged) if Path(rel).suffix.lower() in CODE_EXTS else []
     sym_index = _build_symbol_index(syms) if syms else ([], [])
 
     per_sym: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -316,7 +316,7 @@ def summarize_raw_diff(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     top: Path | None = None,
 ) -> dict[str, Any]:
-    """Filter, annotate with Python AST symbols, and cap an already-captured unified diff.
+    """Filter, annotate with symbols, and cap an already-captured unified diff.
 
     `top` is the directory the diff paths are relative to (default: `repo_dir`).
     """

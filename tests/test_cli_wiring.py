@@ -225,6 +225,50 @@ def test_scrub_secret_is_masked(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert "[SECRET:" in out and fake not in out
 
 
+def test_scrub_multiple_paths_aggregates_and_preserves_single(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src, tests_d, docs = tmp_path / "src", tmp_path / "tests", tmp_path / "docs"
+    for d in (src, tests_d, docs):
+        d.mkdir()
+    (src / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tests_d / "test_app.py").write_text("assert 1\n", encoding="utf-8")
+    (docs / "guide.md").write_text("# guide\n", encoding="utf-8")
+
+    # Single path & omitted path preserve exact single-path output
+    assert cli_main(["scrub", str(src)]) == 0
+    assert f"Scrubbed 1 files in {src.resolve()}:" in capsys.readouterr().out
+    monkeypatch.chdir(src)
+    assert cli_main(["scrub"]) == 0
+    assert f"Scrubbed 1 files in {src.resolve()}:" in capsys.readouterr().out
+
+    # Multi-path clean scan
+    assert cli_main(["scrub", str(src), str(tests_d), str(docs)]) == 0
+    out = capsys.readouterr().out
+    assert "Scrubbed 3 files across 3 paths" in out and "0 secret hits" in out
+
+    # Multi-path with hits across paths + junk cleanup + deduplicated identical path
+    fake = "sk-" + "z9Y8" * 10
+    (tests_d / "leak.py").write_text(f'K = "{fake}"\n', encoding="utf-8")
+    (docs / "notes.txt").write_text(f'K = "{fake}"\n', encoding="utf-8")
+    junk = src / "old.bak"
+    junk.write_text("backup\n", encoding="utf-8")
+
+    assert cli_main(["scrub", str(src), str(src), str(tests_d), str(docs), "--clean-junk", "--apply", "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["files_scanned"] == 6
+    assert payload["clean"] is False
+    assert len(payload["roots"]) == 3
+    hit_files = {h["file"] for h in payload["secret_hits"]}
+    assert hit_files == {str(tests_d / "leak.py"), str(docs / "notes.txt")}
+    assert payload["junk_cleanup"]["applied"] is True and not junk.exists()
+
+    # Missing path fails cleanly with exit 2
+    assert cli_main(["scrub", str(src), str(tmp_path / "missing")]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == "" and "Scrub failed" in cap.err
+
+
 @pytest.mark.parametrize("argv", [["hooks", "install"], ["map", "--install-hooks"]])
 def test_hook_problems_exit_1(argv: list[str], proj: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _git(proj, "init", "-q")
@@ -259,6 +303,65 @@ def test_fleet_pick_warns_and_sync_fails(
     assert cli_main([*base, "sync", "x", "/y"]) == 1
     rows.pop()
     assert cli_main([*base, "sync", "x", "/y"]) == 0
+
+
+def test_fleet_pick_all_ranks_hosts_and_shows_skip_reasons(
+    cfg_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bag_of_tricks import fleet_ops
+
+    rows = [
+        {"host": "retro", "online": False, "error": "timed out"},
+        {"host": "dell", "online": True, "load1": 0.1, "cpus": 8, "load_ratio": 0.012,
+         "mem_avail_mb": 16000, "root_disk_pct": 50.0, "timing": "referee lock held"},
+        {"host": "tv", "online": True, "load1": 4.0, "cpus": 16, "load_ratio": 0.25,
+         "mem_avail_mb": 15000, "root_disk_pct": 70.0, "timing": None},
+        {"host": "tiny", "online": True, "load1": 0.05, "cpus": 2, "load_ratio": 0.025,
+         "mem_avail_mb": 256, "root_disk_pct": 20.0, "timing": None},
+        {"host": "full", "online": True, "load1": 0.1, "cpus": 4, "load_ratio": 0.025,
+         "mem_avail_mb": 8000, "root_disk_pct": 97.0, "timing": None},
+        {"host": "botpc", "online": True, "load1": 0.26, "cpus": 4, "load_ratio": 0.065,
+         "mem_avail_mb": 12617, "root_disk_pct": 38.0, "timing": None},
+    ]
+    monkeypatch.setattr(fleet_ops, "probe_fleet", lambda cfg=None: rows)
+    base = ["--config", str(cfg_file), "fleet", "pick"]
+
+    # Default single-line output stays 100% backward-compatible
+    assert cli_main(base) == 0
+    assert capsys.readouterr().out == "botpc (load 0.26/4c, free RAM 12617 MB)\n"
+
+    # --all ranks best-to-worst and explains skipped/locked/offline hosts
+    assert cli_main([*base, "--all"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0].startswith("#") and "REASON" in lines[0]
+    order = [ln.split()[1] for ln in lines[1:]]
+    assert order == ["botpc", "tv", "full", "tiny", "dell", "retro"]
+    assert "picked" in lines[1]
+    assert "eligible" in lines[2]
+    assert "disk / 97% full" in lines[3]
+    assert "low RAM (256 < 1024 MB)" in lines[4]
+    assert "locked: timing (referee lock held)" in lines[5]
+    assert "offline (timed out)" in lines[6]
+
+    # --table alias + --json exposes ranked list
+    assert cli_main([*base, "--table", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["best"]["host"] == "botpc"
+    assert [r["host"] for r in data["ranked"]] == ["botpc", "tv", "full", "tiny", "dell", "retro"]
+    assert data["ranked"][0]["picked"] is True and data["ranked"][4]["status"] == "locked"
+
+    # When all online hosts are timing-locked, --all still renders the table and exits 75
+    locked_rows = [
+        {"host": "dell", "online": True, "load1": 0.1, "cpus": 8, "load_ratio": 0.012,
+         "mem_avail_mb": 16000, "root_disk_pct": 50.0, "timing": "referee lock held"},
+        {"host": "retro", "online": False, "error": "timed out"},
+    ]
+    monkeypatch.setattr(fleet_ops, "probe_fleet", lambda cfg=None: locked_rows)
+    assert cli_main([*base, "--all"]) == 75
+    cap = capsys.readouterr()
+    assert "locked: timing (referee lock held)" in cap.out
+    assert "no host has room" in cap.err
 
 
 # --- input decoding and search notes -----------------------------------------------

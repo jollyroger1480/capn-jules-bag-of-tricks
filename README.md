@@ -41,6 +41,7 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | `bag csv <file \| ->` | Column profile and sample rows of a CSV or TSV (`-r` rows, `--max-cols`, `--max-cell`). |
 | `bag recent [dir]` | What changed lately: uncommitted paths and last commits. `--mtime` adds files modified in the last `--days` (default 3). |
 | `bag run -- <cmd>` | Runs a command, prints the exit code, errors, and last lines (`--tail`), and keeps the full output in a log file. Passes the exit code through; `--timeout` kills the whole process group. `--test` finds and runs the repo's own test command. |
+| `bag do [name] [args]` | A private cheat sheet of your own shell commands. Without a name it shows a picker (`fzf` if installed). A name shows the command, runs it, and passes the exit code through; other words only list matches. `--list`, `--show`, `--add NAME CMD --what "..."`, `--remove`, `--json`. Entries live in `commands.json` next to `config.json` (0600, never in the repo). `{arg}` or `{arg=default}` values are shell-quoted. Entries marked `--danger` ask first, and need `--yes` without a terminal. |
 | `bag err [file \| -]` | Takes a traceback or compiler output and prints the error lines plus the source around the lines it names. Python, pytest, Node, Go, Rust (panics with left/right, `expected ... found ...`), TypeScript, linker errors, and `path:line` output such as gcc or mypy. Opens only files inside the project. |
 | `bag svc [unit]` | State of a systemd unit and its last relevant log lines, user or system. Without a unit it lists the failed ones. Read-only. |
 | `bag sys` | This machine in a few lines: cores, load, RAM, swap, GPU, and free disk space. |
@@ -83,6 +84,7 @@ Everything runs through `bag`, backed by `~/.cache/bag-of-tricks/` (`locations.j
 | See what is inside one file | `bag outline`, or `bag map` for a script |
 | Read part of a file | `bag slice file.py name` or `bag slice file.py 120-180` |
 | Look at data | `bag json`, `bag csv` |
+| Run a command you keep retyping | `bag do` |
 | Run a build or test without the noise | `bag run -- <cmd>` |
 | Run this repo's tests | `bag run --test` |
 | Get from an error to the code | `bag err` |

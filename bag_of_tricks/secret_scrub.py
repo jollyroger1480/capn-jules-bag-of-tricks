@@ -329,6 +329,85 @@ def scrub_directory(
     )
 
 
+def _prefix_rel(label: str, rel: str, is_file: bool) -> str:
+    if is_file:
+        return label
+    return rel if label == "." else os.path.join(label, rel)
+
+
+def scrub_paths(
+    paths: list[Path] | tuple[Path, ...],
+    *,
+    blocklist: list[str] | None = None,
+    max_file_bytes: int | None = None,
+    large_file_mb: float | None = None,
+    staged: bool = False,
+    strict: bool = False,
+    clean: bool = False,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Scan one or more directories/files and aggregate counts and findings cleanly."""
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for p in paths or [Path(".")]:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            unique.append(p)
+
+    kw: dict[str, Any] = {"blocklist": blocklist, "staged": staged, "strict": strict}
+    if max_file_bytes is not None:
+        kw["max_file_bytes"] = max_file_bytes
+    if large_file_mb is not None:
+        kw["large_file_mb"] = large_file_mb
+
+    if len(unique) == 1:
+        rep = scrub_directory(unique[0], **kw)
+        if clean and not staged and not rep.get("error") and rep["junk_paths"]:
+            rep["junk_cleanup"] = clean_junk(unique[0], rep["junk_paths"], apply=apply)
+        return rep
+
+    roots: list[str] = []
+    files_scanned = 0
+    secret_hits: list[dict[str, Any]] = []
+    junk_paths: list[str] = []
+    large_files: list[dict[str, Any]] = []
+    unscanned: list[dict[str, str]] = []
+    cleaned_paths: list[str] = []
+
+    for p in unique:
+        rep = scrub_directory(p, **kw)
+        if rep.get("error"):
+            return rep
+        roots.append(rep["root"])
+        files_scanned += rep["files_scanned"]
+        is_file = p.is_file() and not staged
+        label = str(p)
+        secret_hits.extend({**h, "file": _prefix_rel(label, h["file"], is_file)} for h in rep["secret_hits"])
+        prefixed_junk = [_prefix_rel(label, j, is_file) for j in rep["junk_paths"]]
+        junk_paths.extend(prefixed_junk)
+        large_files.extend({**lf, "file": _prefix_rel(label, lf["file"], is_file)} for lf in rep["large_files"])
+        unscanned.extend({**u, "file": _prefix_rel(label, u["file"], is_file)} for u in rep["unscanned"])
+        if clean and not staged and rep["junk_paths"]:
+            c_rep = clean_junk(p, rep["junk_paths"], apply=apply)
+            cleaned_paths.extend(_prefix_rel(label, j, is_file) for j in c_rep["paths"])
+
+    out: dict[str, Any] = {
+        "root": ", ".join(roots),
+        "roots": roots,
+        "staged": staged,
+        "files_scanned": files_scanned,
+        "secret_hits": sorted(secret_hits, key=lambda h: (h["file"], h["line"])),
+        "junk_paths": sorted(set(junk_paths)),
+        "large_files": large_files,
+        "unscanned": unscanned,
+        "clean": not secret_hits and not (unscanned and (staged or strict)),
+    }
+    if clean and not staged and junk_paths:
+        out["junk_cleanup"] = {"applied": apply, "count": len(cleaned_paths), "paths": cleaned_paths}
+    return out
+
+
 def clean_junk(root: Path, junk_rel_paths: list[str], *, apply: bool = False) -> dict[str, Any]:
     """Delete junk paths. A symlink is removed as a link; what it points at is never touched."""
     root = root.resolve()

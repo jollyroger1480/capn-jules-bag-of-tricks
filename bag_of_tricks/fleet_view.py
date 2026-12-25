@@ -69,6 +69,36 @@ def render_status(rows: list[dict[str, Any]]) -> str:
     return "".join(f"{ln}\n" for ln in lines)
 
 
+def render_pick_table(ranked: list[dict[str, Any]]) -> str:
+    """Render ranked candidate hosts from `rank_hosts` as an aligned table."""
+    if not ranked:
+        return "No hosts configured.\n"
+    cells: list[tuple[str, str, str, str, str, str]] = []
+    for r in ranked:
+        rank_s = str(r.get("rank", "-"))
+        host_s = strip_control(str(r.get("host", "?")))
+        if r.get("online"):
+            load_s = f"{float(r['load1']):.2f}/{r['cpus']}c" if r.get("load1") is not None and r.get("cpus") is not None else "-"
+            ram_s = f"{int(r['mem_avail_mb'])} MB" if r.get("mem_avail_mb") is not None else "-"
+            disk_s = f"{float(r['root_disk_pct']):.1f}%" if r.get("root_disk_pct") is not None else "-"
+        else:
+            load_s = ram_s = disk_s = "-"
+        reason_s = strip_control(str(r.get("reason") or ""))
+        cells.append((rank_s, host_s, load_s, ram_s, disk_s, reason_s))
+
+    w_rank = max(len("#"), *(len(c[0]) for c in cells))
+    w_host = max(len("HOST"), *(len(c[1]) for c in cells))
+    w_load = max(len("LOAD"), *(len(c[2]) for c in cells))
+    w_ram = max(len("FREE RAM"), *(len(c[3]) for c in cells))
+    w_disk = max(len("DISK /"), *(len(c[4]) for c in cells))
+
+    header = f"{'#':<{w_rank}}  {'HOST':<{w_host}}  {'LOAD':<{w_load}}  {'FREE RAM':>{w_ram}}  {'DISK /':>{w_disk}}  REASON"
+    lines = [header]
+    for rk, hs, ld, rm, dk, rsn in cells:
+        lines.append(f"{rk:<{w_rank}}  {hs:<{w_host}}  {ld:<{w_load}}  {rm:>{w_ram}}  {dk:>{w_disk}}  {rsn}".rstrip())
+    return "".join(f"{ln}\n" for ln in lines)
+
+
 # --- diff ------------------------------------------------------------------------
 
 HASH_PY = TIMING_PY + r"""

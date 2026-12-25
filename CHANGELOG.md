@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `bag do`: a private cheat sheet of shell commands (`commands.json` next to `config.json`), with a picker, search, quoted `{arg}` placeholders, and a confirmation for entries marked danger.
+- `bag fleet pick --all` (alias `--table`): ranks all candidate hosts best-to-worst with load, free RAM, disk usage, and picked/skipped/timing-locked/offline reasons (and `ranked` in `--json`), while leaving the default single-line output unchanged.
+
+### Changed
+
+- `bag scrub [paths...]`: accepts one or more directories/files (defaulting to `.`) and aggregates file counts, secret hits, junk items, and unscanned files cleanly while keeping single-path output identical.
+
 ## [2.5.0] - 2026-12-24
 
 ### Added

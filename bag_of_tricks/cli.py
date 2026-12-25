@@ -39,6 +39,7 @@ COMMANDS: dict[str, dict[str, str]] = {
     },
     "Run": {
         "run": "Run a command and print only its result, errors, and tail",
+        "do": "Run a saved command from your private cheat sheet",
         "wait": "Wait for a process, a systemd unit, or a line in a log, with a time limit",
         "guard": "Run a heavy command under a lock + nice/ionice/RAM guard",
         "ports": "Listening TCP ports, top processes & GPU snapshot",
@@ -75,6 +76,7 @@ PLUGINS = {
     "stats": "usage",
     "wait": "wait_for",
     "floor": "floor_view",
+    "do": "cheat_sheet",
 }
 
 NEEDS_CONFIG = {"find", "tool", "refresh", "fleet", "doctor", "floor"}
@@ -271,6 +273,8 @@ def _args_fleet(p: argparse.ArgumentParser) -> None:
     pf_st.add_argument("--json", action="store_true")
     pf_pk = fsub.add_parser("pick", help="Pick the least-loaded awake host for heavy work")
     pf_pk.add_argument("--min-free-mb", type=int, default=1024)
+    pf_pk.add_argument("--all", "--table", action="store_true", dest="all",
+                       help="Show all candidate hosts ranked best-to-worst with load, RAM, and skip/lock reasons")
     pf_pk.add_argument("--json", action="store_true")
     pf_df = fsub.add_parser("diff", help="Compare one file or folder on every host with the copy here")
     pf_df.add_argument("path", help="File or folder; a path in your home folder is looked up in the home folder there")
@@ -286,7 +290,7 @@ def _args_fleet(p: argparse.ArgumentParser) -> None:
 
 
 def _args_scrub(p: argparse.ArgumentParser) -> None:
-    p.add_argument("path", nargs="?", type=Path, default=Path("."), help="Directory or file to scan (default: .)")
+    p.add_argument("paths", nargs="*", type=Path, default=[Path(".")], help="Directories or files to scan (default: .)")
     p.add_argument("--blocklist", type=Path, default=None, help="Optional file of private terms to forbid")
     p.add_argument("--staged", action="store_true", help="Scan only git-staged files (for pre-commit hooks)")
     p.add_argument("--strict", action="store_true", help="Also fail when a file could not be scanned (--staged always does)")
@@ -707,6 +711,24 @@ def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 f"{best['host']} is only the best of the rest",
                 file=sys.stderr,
             )
+        if args.all:
+            from .fleet_ops import rank_hosts
+            from .fleet_view import render_pick_table
+
+            ranked = rank_hosts(rows, min_free_mb=args.min_free_mb)
+            if blocked:
+                why = "; ".join(f"{r['host']}: timing session ({r['timing']})" for r in blocked)
+                print(f"no host has room: {why}", file=sys.stderr)
+            if args.json:
+                payload: dict[str, Any] = {"best": best, "ranked": ranked, "fleet": rows}
+                if blocked:
+                    payload["timing_blocked"] = True
+                _print_json(payload)
+            else:
+                print(render_pick_table(ranked), end="")
+            if blocked:
+                return EX_TEMPFAIL
+            return 0 if best else 1
         if blocked:
             why = "; ".join(f"{r['host']}: timing session ({r['timing']})" for r in blocked)
             print(f"no host has room: {why}", file=sys.stderr)
@@ -741,24 +763,29 @@ def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 
 def _cmd_scrub(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
-    from .secret_scrub import clean_junk, load_blocklist, scrub_directory
+    from .secret_scrub import load_blocklist, scrub_paths
 
     try:
         terms = load_blocklist(args.blocklist)
     except OSError as exc:
         print(f"bag scrub: {exc}", file=sys.stderr)
         return 2
-    rep = scrub_directory(args.path, blocklist=terms, staged=args.staged, strict=args.strict)
+    if args.clean_junk and args.staged:
+        print("Notice: --clean-junk is skipped in --staged mode.", file=sys.stderr)
+    rep = scrub_paths(
+        args.paths,
+        blocklist=terms,
+        staged=args.staged,
+        strict=args.strict,
+        clean=args.clean_junk and not args.staged,
+        apply=args.apply,
+    )
     if rep.get("error"):
         print(f"Scrub failed in {rep['root']}: {rep['error']}", file=sys.stderr)
         if args.json:
             _print_json(rep)
         return 2
-    clean_rep = None
-    if args.clean_junk and args.staged:
-        print("Notice: --clean-junk is skipped in --staged mode.", file=sys.stderr)
-    elif args.clean_junk and rep["junk_paths"]:
-        clean_rep = clean_junk(args.path, rep["junk_paths"], apply=args.apply)
+    clean_rep = rep.pop("junk_cleanup", None)
     if args.json:
         out = dict(rep)
         if clean_rep is not None:
@@ -766,8 +793,13 @@ def _cmd_scrub(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         _print_json(out)
     else:
         scope = "staged files" if args.staged else "files"
+        where = (
+            f"across {len(rep['roots'])} paths ({', '.join(rep['roots'])})"
+            if "roots" in rep
+            else f"in {rep['root']}"
+        )
         print(
-            f"Scrubbed {rep['files_scanned']} {scope} in {rep['root']}: "
+            f"Scrubbed {rep['files_scanned']} {scope} {where}: "
             f"{len(rep['secret_hits'])} secret hits, {len(rep['junk_paths'])} junk items, "
             f"{len(rep['large_files'])} large files, {len(rep['unscanned'])} unscanned."
         )
@@ -896,6 +928,8 @@ def main(argv: list[str] | None = None) -> int:
     command = args.bag_command
     if command == "slice" and not any(e.startswith("-") for e in extra):
         args.symbols += extra  # older argparse drops symbols typed after an option
+    elif command == "do" and not any(e.startswith("-") for e in extra):
+        args.words += extra
     elif extra:
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
 

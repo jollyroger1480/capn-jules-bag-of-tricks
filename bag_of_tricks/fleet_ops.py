@@ -408,6 +408,90 @@ def timing_blocked(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return []
 
 
+def _host_score_key(r: dict[str, Any]) -> tuple[float, int]:
+    return (
+        _num(r.get("load_ratio"), 99.0) - min(0.25, (_num(r.get("mem_avail_mb"), 0) / 32768.0) * 0.25),
+        -int(_num(r.get("cpus"), 1)),
+    )
+
+
+def _resource_shortfalls(r: dict[str, Any], *, min_free_mb: int) -> str:
+    why: list[str] = []
+    mem = _num(r.get("mem_avail_mb"), 0)
+    disk = _num(r.get("root_disk_pct"), 100.0)
+    if mem < min_free_mb:
+        why.append(f"low RAM ({int(mem)} < {min_free_mb} MB)")
+    if disk >= 95.0:
+        why.append(f"disk / {disk:g}% full")
+    return ", ".join(why)
+
+
+def rank_hosts(rows: list[dict[str, Any]], *, min_free_mb: int = 1024) -> list[dict[str, Any]]:
+    """Rank every probed host best-to-worst with load, free RAM, and pick/skip/lock reason."""
+    ready: list[dict[str, Any]] = []
+    low_room: list[dict[str, Any]] = []
+    locked: list[dict[str, Any]] = []
+    offline: list[dict[str, Any]] = []
+
+    for r in rows:
+        if not r.get("online"):
+            offline.append(r)
+        elif r.get("timing"):
+            locked.append(r)
+        elif _num(r.get("mem_avail_mb"), 0) >= min_free_mb and _num(r.get("root_disk_pct"), 100.0) < 95.0:
+            ready.append(r)
+        else:
+            low_room.append(r)
+
+    ready.sort(key=_host_score_key)
+    low_room.sort(key=_host_score_key)
+    locked.sort(key=_host_score_key)
+
+    ranked: list[dict[str, Any]] = []
+    for idx, r in enumerate(ready):
+        picked = idx == 0
+        ranked.append({
+            **r,
+            "rank": len(ranked) + 1,
+            "picked": picked,
+            "meets_min": True,
+            "status": "picked" if picked else "eligible",
+            "reason": "picked" if picked else "eligible",
+        })
+    for idx, r in enumerate(low_room):
+        picked = not ready and idx == 0
+        why = _resource_shortfalls(r, min_free_mb=min_free_mb)
+        ranked.append({
+            **r,
+            "rank": len(ranked) + 1,
+            "picked": picked,
+            "meets_min": False,
+            "status": "picked" if picked else "skipped",
+            "reason": f"picked fallback ({why})" if picked else f"skipped: {why}",
+        })
+    for r in locked:
+        ranked.append({
+            **r,
+            "rank": len(ranked) + 1,
+            "picked": False,
+            "meets_min": False,
+            "status": "locked",
+            "reason": f"locked: timing ({r['timing']})",
+        })
+    for r in offline:
+        err = f" ({r['error']})" if r.get("error") else ""
+        why = ("ssh works, no probe" if r.get("reachable") else "offline") + err
+        ranked.append({
+            **r,
+            "rank": len(ranked) + 1,
+            "picked": False,
+            "meets_min": False,
+            "status": "offline",
+            "reason": why,
+        })
+    return ranked
+
+
 def pick_best_host(rows: list[dict[str, Any]], *, min_free_mb: int = 1024) -> dict[str, Any] | None:
     """Pick the least-loaded awake host that is not in a timing session and has room.
 
@@ -427,10 +511,7 @@ def pick_best_host(rows: list[dict[str, Any]], *, min_free_mb: int = 1024) -> di
     if not candidates:
         meets = False
         candidates = eligible
-    candidates.sort(key=lambda r: (
-        _num(r.get("load_ratio"), 99.0) - min(0.25, (_num(r.get("mem_avail_mb"), 0) / 32768.0) * 0.25),
-        -int(_num(r.get("cpus"), 1)),
-    ))
+    candidates.sort(key=_host_score_key)
     return {**candidates[0], "meets_min": meets}
 
 

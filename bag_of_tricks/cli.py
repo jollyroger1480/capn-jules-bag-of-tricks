@@ -48,7 +48,7 @@ COMMANDS: dict[str, dict[str, str]] = {
         "bench": "Reproducible local token & latency benchmark",
     },
     "Fleet and setup": {
-        "fleet": "Multi-machine health, load picker, file compare & safe rsync (status, pick, diff, sync)",
+        "fleet": "Multi-machine health, load picker, file compare, safe rsync & error logs (status, pick, diff, sync, err)",
         "refresh": "Refresh location, tool & FTS5 indexes",
         "doctor": "Check indexes, broken symlinks, disk & fleet",
         "init": "Write starter config.json if not present",
@@ -287,6 +287,12 @@ def _args_fleet(p: argparse.ArgumentParser) -> None:
     pf_sy.add_argument("--host", action="append", help="Limit to specific host(s)")
     pf_sy.add_argument("--apply", action="store_true", help="Actually transfer files (default is dry-run)")
     pf_sy.add_argument("--json", action="store_true")
+    pf_er = fsub.add_parser("err", help="Failed units and recent error journal lines across the fleet")
+    pf_er.add_argument("--host", action="append", help="Limit to specific host(s)")
+    pf_er.add_argument("--since", default="24h", help="Journal time window: 15m, 6h, 24h, 2d, today, yesterday, or ISO (default: 24h)")
+    pf_er.add_argument("--lines", type=int, default=40, help="Max journal lines per host, 1..200 (default: 40)")
+    pf_er.add_argument("--timeout", type=float, default=10, help="Seconds until a silent host is given up (default: 10)")
+    pf_er.add_argument("--json", action="store_true")
 
 
 def _args_scrub(p: argparse.ArgumentParser) -> None:
@@ -759,6 +765,19 @@ def _cmd_fleet(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             if not res:
                 print("No ssh_hosts configured in config.json.")
         return 1 if any(not row["ok"] for row in res) else 0
+    if args.fleet_cmd == "err":
+        from .fleet_view import err_fleet, render_err
+
+        try:
+            res = err_fleet(cfg, hosts=args.host, since=args.since, lines=args.lines, limit_sec=args.timeout)
+        except ValueError as exc:
+            print(f"bag fleet err: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            _print_json(res)
+        else:
+            print(render_err(res), end="")
+        return 0
     return 1
 
 

@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `bag do`: a private cheat sheet of shell commands (`commands.json` next to `config.json`), with a picker, search, quoted `{arg}` placeholders, and a confirmation for entries marked danger.
 - `bag fleet pick --all` (alias `--table`): ranks all candidate hosts best-to-worst with load, free RAM, disk usage, and picked/skipped/timing-locked/offline reasons (and `ranked` in `--json`), while leaving the default single-line output unchanged.
+- `bag fleet err [--host NAME] [--since 24h] [--lines 40] [--json]`: gathers failed systemd units and compacted, redacted `journalctl --priority=err` lines across the fleet, skipping `journalctl` on hosts in an active timing session and handling WSL/no-systemd hosts cleanly.
 
 ### Changed
 

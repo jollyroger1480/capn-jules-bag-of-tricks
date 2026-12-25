@@ -311,16 +311,16 @@ def test_fleet_pick_all_ranks_hosts_and_shows_skip_reasons(
     from bag_of_tricks import fleet_ops
 
     rows = [
-        {"host": "retro", "online": False, "error": "timed out"},
-        {"host": "dell", "online": True, "load1": 0.1, "cpus": 8, "load_ratio": 0.012,
+        {"host": "node-c", "online": False, "error": "timed out"},
+        {"host": "node-b", "online": True, "load1": 0.1, "cpus": 8, "load_ratio": 0.012,
          "mem_avail_mb": 16000, "root_disk_pct": 50.0, "timing": "referee lock held"},
-        {"host": "tv", "online": True, "load1": 4.0, "cpus": 16, "load_ratio": 0.25,
+        {"host": "node-a", "online": True, "load1": 4.0, "cpus": 16, "load_ratio": 0.25,
          "mem_avail_mb": 15000, "root_disk_pct": 70.0, "timing": None},
         {"host": "tiny", "online": True, "load1": 0.05, "cpus": 2, "load_ratio": 0.025,
          "mem_avail_mb": 256, "root_disk_pct": 20.0, "timing": None},
         {"host": "full", "online": True, "load1": 0.1, "cpus": 4, "load_ratio": 0.025,
          "mem_avail_mb": 8000, "root_disk_pct": 97.0, "timing": None},
-        {"host": "botpc", "online": True, "load1": 0.26, "cpus": 4, "load_ratio": 0.065,
+        {"host": "worker-a", "online": True, "load1": 0.26, "cpus": 4, "load_ratio": 0.065,
          "mem_avail_mb": 12617, "root_disk_pct": 38.0, "timing": None},
     ]
     monkeypatch.setattr(fleet_ops, "probe_fleet", lambda cfg=None: rows)
@@ -328,7 +328,7 @@ def test_fleet_pick_all_ranks_hosts_and_shows_skip_reasons(
 
     # Default single-line output stays 100% backward-compatible
     assert cli_main(base) == 0
-    assert capsys.readouterr().out == "botpc (load 0.26/4c, free RAM 12617 MB)\n"
+    assert capsys.readouterr().out == "worker-a (load 0.26/4c, free RAM 12617 MB)\n"
 
     # --all ranks best-to-worst and explains skipped/locked/offline hosts
     assert cli_main([*base, "--all"]) == 0
@@ -336,7 +336,7 @@ def test_fleet_pick_all_ranks_hosts_and_shows_skip_reasons(
     lines = out.splitlines()
     assert lines[0].startswith("#") and "REASON" in lines[0]
     order = [ln.split()[1] for ln in lines[1:]]
-    assert order == ["botpc", "tv", "full", "tiny", "dell", "retro"]
+    assert order == ["worker-a", "node-a", "full", "tiny", "node-b", "node-c"]
     assert "picked" in lines[1]
     assert "eligible" in lines[2]
     assert "disk / 97% full" in lines[3]
@@ -347,8 +347,8 @@ def test_fleet_pick_all_ranks_hosts_and_shows_skip_reasons(
     # --table alias + --json exposes ranked list
     assert cli_main([*base, "--table", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["best"]["host"] == "botpc"
-    assert [r["host"] for r in data["ranked"]] == ["botpc", "tv", "full", "tiny", "dell", "retro"]
+    assert data["best"]["host"] == "worker-a"
+    assert [r["host"] for r in data["ranked"]] == ["worker-a", "node-a", "full", "tiny", "node-b", "node-c"]
     assert data["ranked"][0]["picked"] is True and data["ranked"][4]["status"] == "locked"
 
     # When all online hosts are timing-locked, --all still renders the table and exits 75

@@ -55,7 +55,7 @@ def render_status(rows: list[dict[str, Any]]) -> str:
     for r in rows:
         name = r["host"].ljust(width)
         if not r.get("online"):
-            state = "ssh works, no probe" if r.get("reachable") else "OFFLINE"
+            state = "non-POSIX host" if r.get("non_posix") else ("ssh works, no probe" if r.get("reachable") else "OFFLINE")
             lines.append(f"{name}  {state}" + (f" ({r['error']})" if r.get("error") else ""))
             continue
         parts = [f"load {r['load1']:g}/{r['cpus']}", f"RAM {r['mem_avail_mb'] / 1024:.1f} of {r['mem_total_mb'] / 1024:.0f}G free"]
@@ -394,6 +394,7 @@ def err_fleet(
                 "host": host,
                 "online": False,
                 "reachable": bool(r.get("reachable", False)),
+                "non_posix": bool(r.get("non_posix", False)),
                 "error": redact(strip_control(str(r.get("error") or "offline"))),
                 "timing": None,
                 "skipped_reason": None,
@@ -439,7 +440,7 @@ def render_err(res: dict[str, Any]) -> str:
     for r in rows:
         name = r["host"].ljust(width)
         if not r.get("online"):
-            state = "ssh works, no probe" if r.get("reachable") else "OFFLINE"
+            state = "non-POSIX host" if r.get("non_posix") else ("ssh works, no probe" if r.get("reachable") else "OFFLINE")
             err = f" ({r['error']})" if r.get("error") else ""
             lines.append(f"{name}  {state}{err}")
             continue

@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- `bag fleet` (`ask_host` / `status` / `err`): detects Windows/non-POSIX SSH hosts where `nice` is unrecognized (labeling them cleanly as `non-POSIX host` instead of leaking raw `cmd.exe` stderr) and retries once without `nice` on minimal POSIX hosts missing `nice`.
 - `bag scrub [paths...]`: accepts one or more directories/files (defaulting to `.`) and aggregates file counts, secret hits, junk items, and unscanned files cleanly while keeping single-path output identical.
 
 ## [2.5.0] - 2026-12-24

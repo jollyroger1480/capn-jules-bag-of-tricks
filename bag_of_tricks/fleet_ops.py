@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -324,25 +325,36 @@ def fill_config(template: str, fleet_cfg: dict[str, Any] | None = None, *, healt
     return template.replace("__FLEET_CFG_JSON__", repr(safe_cfg))
 
 
-def ask_host(target: str | None, script: str, *, connect_sec: int = 2, limit_sec: float = 6) -> dict[str, Any]:
-    """Run a Python script on a host (None: this one) and read the JSON object it prints.
+_WINDOWS_NO_NICE = (
+    "is not recognized as an internal or external command",
+    "'nice' is not recognized",
+    "not recognized as the name of a cmdlet",
+)
+_POSIX_NO_NICE = (
+    "nice: not found",
+    "nice: command not found",
+    "nice: no such file or directory",
+)
 
-    One ssh connection, and never longer than `limit_sec`. A host without an answer comes back
-    as `online: False` and an `error`; `reachable: True` there means ssh itself worked.
-    """
-    if target is None:
-        cmd = [*python_cmd(), "-"]
-    elif not safe_ssh_target(target):
-        return {"online": False, "error": "bad ssh_target in config"}
-    else:
-        cmd = ["ssh", "-o", f"ConnectTimeout={int(connect_sec)}", "-o", "BatchMode=yes", "--", target,
-               "nice", "-n", "19", "python3", "-I", "-"]
-    try:
-        r = subprocess.run(cmd, input=script, capture_output=True, text=True, errors="replace", timeout=limit_sec)
-    except subprocess.TimeoutExpired:
-        return {"online": False, "error": f"no answer in {limit_sec:g}s"}
-    except OSError as exc:
-        return {"online": False, "error": str(exc)}
+
+def missing_nice(stderr: str | None) -> str | None:
+    """How ssh stderr shows that `nice` is missing: 'windows' for cmd.exe/PowerShell, 'posix' for a shell."""
+    low = (stderr or "").lower()
+    if any(hint in low for hint in _WINDOWS_NO_NICE):
+        return "windows"
+    if any(hint in low for hint in _POSIX_NO_NICE):
+        return "posix"
+    return None
+
+
+def _ssh_argv(target: str, connect_sec: int, *, nice: bool = True) -> list[str]:
+    cmd = ["ssh", "-o", f"ConnectTimeout={int(connect_sec)}", "-o", "BatchMode=yes", "--", target]
+    if nice:
+        cmd += ["nice", "-n", "19"]
+    return [*cmd, "python3", "-I", "-"]
+
+
+def _answer(r: subprocess.CompletedProcess[str], *, reachable: bool) -> dict[str, Any]:
     try:
         data = json.loads(r.stdout) if r.returncode == 0 else None
     except ValueError:
@@ -350,7 +362,57 @@ def ask_host(target: str | None, script: str, *, connect_sec: int = 2, limit_sec
     if isinstance(data, dict):
         return data
     said = strip_control(redact(" ".join((r.stderr or "").split())))[:120]
-    return {"online": False, "reachable": target is None or r.returncode != 255, "error": said or f"exit {r.returncode}"}
+    return {"online": False, "reachable": reachable, "error": said or f"exit {r.returncode}"}
+
+
+def ask_host(target: str | None, script: str, *, connect_sec: int = 2, limit_sec: float = 6) -> dict[str, Any]:
+    """Run a Python script on a host (None: this one) and read the JSON object it prints.
+
+    One ssh connection, and never longer than `limit_sec`. A host without an answer comes back
+    as `online: False` and an `error`; `reachable: True` there means ssh itself worked.
+    A Windows/non-POSIX ssh host (cmd.exe rejects `nice`) is marked `non_posix: True`.
+    A POSIX host whose `nice` is missing is tried once more without `nice`.
+    """
+    if target is None:
+        cmd = [*python_cmd(), "-"]
+    elif not safe_ssh_target(target):
+        return {"online": False, "error": "bad ssh_target in config"}
+    else:
+        deadline = time.monotonic() + limit_sec
+        try:
+            r = subprocess.run(
+                _ssh_argv(target, connect_sec), input=script,
+                capture_output=True, text=True, errors="replace", timeout=limit_sec,
+            )
+        except subprocess.TimeoutExpired:
+            return {"online": False, "error": f"no answer in {limit_sec:g}s"}
+        except OSError as exc:
+            return {"online": False, "error": str(exc)}
+        no_nice = missing_nice(r.stderr) if r.returncode != 0 else None
+        if no_nice == "windows":
+            return {"online": False, "reachable": True, "non_posix": True,
+                    "error": "windows host: nice not supported"}
+        if no_nice == "posix":
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return {"online": False, "error": f"no answer in {limit_sec:g}s"}
+            try:
+                r = subprocess.run(
+                    _ssh_argv(target, connect_sec, nice=False), input=script,
+                    capture_output=True, text=True, errors="replace", timeout=left,
+                )
+            except subprocess.TimeoutExpired:
+                return {"online": False, "error": f"no answer in {limit_sec:g}s"}
+            except OSError as exc:
+                return {"online": False, "error": str(exc)}
+        return _answer(r, reachable=r.returncode != 255)
+    try:
+        r = subprocess.run(cmd, input=script, capture_output=True, text=True, errors="replace", timeout=limit_sec)
+    except subprocess.TimeoutExpired:
+        return {"online": False, "error": f"no answer in {limit_sec:g}s"}
+    except OSError as exc:
+        return {"online": False, "error": str(exc)}
+    return _answer(r, reachable=True)
 
 
 def fleet_hosts(cfg: dict[str, Any], *, extra: bool = False) -> list[tuple[str, str | None]]:
@@ -480,7 +542,8 @@ def rank_hosts(rows: list[dict[str, Any]], *, min_free_mb: int = 1024) -> list[d
         })
     for r in offline:
         err = f" ({r['error']})" if r.get("error") else ""
-        why = ("ssh works, no probe" if r.get("reachable") else "offline") + err
+        state = "non-POSIX host" if r.get("non_posix") else ("ssh works, no probe" if r.get("reachable") else "offline")
+        why = state + err
         ranked.append({
             **r,
             "rank": len(ranked) + 1,
